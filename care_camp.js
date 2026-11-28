@@ -79,6 +79,95 @@
     return Number.isFinite(n) ? n : fb;
   };
 
+  /* ------------------------------------------------------------------
+   * (B1) RENDER BẢNG THEO LÔ (CHUNKED RENDERING)
+   * ------------------------------------------------------------------
+   * VẤN ĐỀ: bảng "nhóm đang chạy" có thể chứa vài trăm dòng <tr>, mỗi
+   *   dòng có 12 ô + nhiều inline style + input/button. Gán bằng
+   *   `innerHTML = <chuỗi rất lớn>` sẽ block main thread liên tục →
+   *   UI đứng hình (lag) khi bảng tự làm mới sau mỗi vòng quét.
+   *
+   * GIẢI PHÁP: dựng sẵn HTML từng dòng, rồi chèn theo LÔ 40 dòng qua
+   *   requestAnimationFrame (fallback setTimeout) → mỗi frame chỉ chèn
+   *   40 dòng → trình duyệt vẫn vẽ/kéo được → KHÔNG bị đứng hình.
+   *
+   * ⚠️ CHỐNG NHÂN ĐÔI: dùng "token" đánh dấu lượt render hiện hành.
+   *   Nếu có lượt render mới bắt đầu (quét xong / đổi ngưỡng) → token
+   *   cũ bị huỷ → các lô còn dang dở dừng lại (không ghi thêm vào DOM).
+   * ---------------------------------------------------------------- */
+  const RENDER_CHUNK_SIZE = 40;
+  // Token riêng cho TỪNG bảng → lượt render của bảng A không huỷ bảng B.
+  const _renderTokens = new WeakMap();
+
+  /** Lấy token lượt render hiện hành của 1 phần tử (đồng bộ tăng 1) */
+  function _nextRenderToken(el) {
+    const t = (_renderTokens.get(el) || 0) + 1;
+    _renderTokens.set(el, t);
+    return t;
+  }
+
+  /** Lên lịch chạy callback ở frame kế tiếp (fallback khi không có rAF) */
+  function _nextFrame(fn) {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(fn);
+    } else {
+      setTimeout(fn, 16);
+    }
+  }
+
+  /**
+   * Chèn danh sách HTML dòng vào tbody theo LÔ (không block UI).
+   *
+   * @param {HTMLElement} tbody
+   * @param {string[]} chunkItems  mỗi phần tử = HTML của 1 dòng
+   * @param {number} token         token của lượt render (để huỷ lượt cũ)
+   * @param {string} emptyHtml     HTML hiển thị khi không có dòng nào
+   * @returns {Promise<void>}
+   */
+  function renderRowsChunked(tbody, chunkItems, token, emptyHtml = "") {
+    return new Promise((resolve) => {
+      if (!tbody) {
+        resolve();
+        return;
+      }
+      if (!chunkItems.length) {
+        tbody.innerHTML = emptyHtml;
+        resolve();
+        return;
+      }
+
+      // Dọn bảng 1 lần, sau đó chèn theo lô.
+      tbody.innerHTML = "";
+
+      let i = 0;
+      // ⚠️ Dùng <tbody> tạm (KHÔNG dùng <template>): trình phân tích HTML
+      //    với ngữ cảnh <template> có thể BỎ QUA thẻ <tr> → mất dòng.
+      //    <tbody> tạm thì <tr> luôn được giữ đúng.
+      const holder = document.createElement("tbody");
+      const step = () => {
+        // Lượt render mới đã bắt đầu → huỷ lượt này (tránh nhân đôi).
+        if (token !== _renderTokens.get(tbody)) {
+          resolve();
+          return;
+        }
+        const end = Math.min(i + RENDER_CHUNK_SIZE, chunkItems.length);
+        // Gom 1 lô vào 1 chuỗi → parse 1 lần (nhanh hơn nhiều lần append).
+        holder.innerHTML = chunkItems.slice(i, end).join("");
+        const frag = document.createDocumentFragment();
+        while (holder.firstChild) frag.appendChild(holder.firstChild);
+        tbody.appendChild(frag);
+        i = end;
+
+        if (i < chunkItems.length) {
+          _nextFrame(step);
+        } else {
+          resolve();
+        }
+      };
+      _nextFrame(step);
+    });
+  }
+
   /**
    * Gửi thông báo Telegram (tắt / bật lại nhóm).
    *
@@ -942,10 +1031,19 @@
             optimizationGoal: adset.optimization_goal || "",
             effectiveStatus: adset.effective_status || adset.status || "",
             isPaused: (adset.effective_status || adset.status) === "PAUSED",
-            // Chiến dịch có đang bật không (effective_status = ACTIVE)
-            isCampaignActive:
-              (adset.campaign?.effective_status || adset.campaign?.status) ===
+            // Chiến dịch có đang bật không?
+            // ⚠️ Dùng ACTIVE_STATES (ACTIVE / WITH_ISSUES / IN_PROCESS) —
+            //    so cứng "ACTIVE" sẽ coi nhầm chiến dịch đang chạy nhưng có
+            //    cảnh báo là "đã tắt" → mất chức năng theo dõi.
+            isCampaignActive: [
               "ACTIVE",
+              "WITH_ISSUES",
+              "IN_PROCESS",
+            ].includes(
+              String(
+                adset.campaign?.effective_status || adset.campaign?.status || "",
+              ).toUpperCase(),
+            ),
             metrics,
             inboxCount,
             cpl,
@@ -1037,7 +1135,7 @@
     return `${money(lim.maxSpend)} | ${money(lim.maxPrice)}${state.settings.useCpcCombo ? ` | CPC ${money(lim.maxCpc)}` : ""} | ${money(lim.maxCpm)}`;
   }
 
-  function renderRowsTable() {
+  async function renderRowsTable() {
     const tb = $("ccTableBody");
     if (!tb) return;
     // Chỉ hiển thị nhóm ĐANG BẬT (ACTIVE) và thuộc chiến dịch ĐANG BẬT (ACTIVE)
@@ -1047,13 +1145,11 @@
     const hiddenCount = state.rows.filter(
       (r) => !r.error && (r.isPaused || !r.isCampaignActive),
     ).length;
-    if (!rows.length) {
-      tb.innerHTML =
-        '<tr><td colspan="12" style="text-align:center;color:#65676b;padding:20px">Chưa có nhóm nào đang bật — bấm "Tải danh sách nhóm".</td></tr>';
-      return;
-    }
-    tb.innerHTML = rows
-      .map((r) => {
+    const EMPTY_HTML =
+      '<tr><td colspan="12" style="text-align:center;color:#65676b;padding:20px">Chưa có nhóm nào đang bật — bấm "Tải danh sách nhóm".</td></tr>';
+
+    // (B1) Dựng sẵn HTML từng dòng, chèn theo LÔ để không block UI.
+    const rowHtml = rows.map((r) => {
         const lim = limitsFor(r.adsetId);
         const bad = isBreached(r);
         const watched = state.monitored.some(
@@ -1103,8 +1199,10 @@
           </div>
         </td>
       </tr>`;
-      })
-      .join("");
+    });
+
+    // Chèn theo lô (40 dòng/lần) → không block main thread khi bảng lớn.
+    await renderRowsChunked(tb, rowHtml, _nextRenderToken(tb), EMPTY_HTML);
 
     // Thông báo số nhóm bị ẩn (đã tắt hoặc chiến dịch đã tắt)
     const info = $("ccHiddenInfo");
@@ -1122,7 +1220,7 @@
     }
   }
 
-  function renderMonitoredTable() {
+  async function renderMonitoredTable() {
     const tb = $("ccMonBody");
     if (!tb) return;
 
@@ -1134,12 +1232,10 @@
         : "";
     }
 
-    if (!state.monitored.length) {
-      tb.innerHTML =
-        '<tr><td colspan="7" style="text-align:center;color:#65676b;padding:16px">Chưa có nhóm nào được giám sát.</td></tr>';
-      return;
-    }
-    const rows = state.monitored.map((m) => {
+    const EMPTY_HTML =
+      '<tr><td colspan="7" style="text-align:center;color:#65676b;padding:16px">Chưa có nhóm nào được giám sát.</td></tr>';
+
+    const rowHtml = state.monitored.map((m) => {
       const live = state.rows.find(
         (r) => String(r.adsetId) === String(m.adsetId),
       );
@@ -1177,10 +1273,10 @@
         </td>
       </tr>`;
     });
-    tb.innerHTML = rows.join("");
+    await renderRowsChunked(tb, rowHtml, _nextRenderToken(tb), EMPTY_HTML);
   }
 
-  function renderAutoPausedTable() {
+  async function renderAutoPausedTable() {
     const tb = $("ccPausedBody");
     if (!tb) return;
 
@@ -1192,14 +1288,11 @@
         : "";
     }
 
-    if (!state.autoPaused.length) {
-      tb.innerHTML =
-        '<tr><td colspan="10" style="text-align:center;color:#65676b;padding:16px">Chưa có nhóm nào bị tắt tự động.</td></tr>';
-      return;
-    }
-    tb.innerHTML = state.autoPaused
-      .map(
-        (p) => `<tr>
+    const EMPTY_HTML =
+      '<tr><td colspan="10" style="text-align:center;color:#65676b;padding:16px">Chưa có nhóm nào bị tắt tự động.</td></tr>';
+
+    const rowHtml = state.autoPaused.map(
+      (p) => `<tr>
         <td style="font-size:11px;color:#65676b">${esc(p.accountName || "-")}</td>
         <td style="color:#1877f2;font-size:12px;font-weight:bold">${esc(p.campaignName || "-")}</td>
         <td style="font-weight:bold;font-size:13px">${esc(p.name || "-")}
@@ -1218,8 +1311,8 @@
           <button class="cc-btn-del-paused" data-id="${esc(p.adsetId)}" title="Xoá nhóm này khỏi danh sách đã tắt tự động" style="padding:4px 9px;font-size:11px;cursor:pointer;background:#fa383e;color:#fff;border:none;border-radius:4px">🗑️ Xoá</button>
         </td>
       </tr>`,
-      )
-      .join("");
+    );
+    await renderRowsChunked(tb, rowHtml, _nextRenderToken(tb), EMPTY_HTML);
   }
 
   function renderLogs() {
@@ -1254,11 +1347,20 @@
       .join("");
   }
 
-  function renderAll() {
+  /**
+   * Render toàn bộ các bảng của Care Camp.
+   *
+   * ⚠️ Bảng "nhóm đang chạy" / "đang giám sát" / "đã tắt tự động" được chèn
+   *    theo LÔ (40 dòng/lần, xem renderRowsChunked) → việc ghi vào DOM là
+   *    BẤT ĐỒNG BỘ. Hàm này await để khi nó resolve thì DOM đã đầy đủ,
+   *    đảm bảo các hàm đọc checkbox / ô ngưỡng (doStartMonitoring,
+   *    buildMonitorList) không bỏ sót dòng chưa kịp render.
+   */
+  async function renderAll() {
     renderStatCards();
-    renderRowsTable();
-    renderMonitoredTable();
-    renderAutoPausedTable();
+    await renderRowsTable();
+    await renderMonitoredTable();
+    await renderAutoPausedTable();
     renderLogs();
     renderRunningState();
   }
@@ -1411,12 +1513,16 @@
     if (!checked.length)
       return toast("❌ Hãy tick ít nhất 1 nhóm quảng cáo.", "err");
 
+    // ⚠️ Chờ bảng render xong (render theo lô) để buildMonitorList đọc
+    //    được giá trị ô ngưỡng mà user vừa sửa trên bảng.
+    await renderAll();
+
     const list = buildMonitorList(checked);
 
     state.monitored = list;
     state.running = true;
     await saveState(true);
-    renderAll();
+    await renderAll();
     startTimer();
     toast(`🚀 Đang giám sát ${list.length} ${label}.`, "ok");
     // (D) Quét sẽ do background thực hiện qua alarm 1 phút
@@ -1424,6 +1530,9 @@
   }
 
   async function doStartMonitoring() {
+    // ⚠️ Bảng được render theo LÔ (bất đồng bộ) → chờ render xong để mọi
+    //    dòng đều có trong DOM, tránh bỏ sót checkbox của dòng chưa chèn.
+    await renderAll();
     const checked = Array.from(
       document.querySelectorAll("#ccTableBody .cc-check:checked"),
     ).map((c) => c.value);
@@ -1455,6 +1564,9 @@
       return toast("❌ Không có nhóm nào đang bật để giám sát.", "err");
 
     // Đồng bộ tick trên bảng cho khớp danh sách đang giám sát
+    // ⚠️ Bảng được render theo LÔ (bất đồng bộ) → chờ render xong trước khi
+    //    tick, nếu không sẽ bỏ sót những dòng chưa kịp chèn vào DOM.
+    await renderAll();
     const ids = rows.map((r) => String(r.adsetId));
     document
       .querySelectorAll("#ccTableBody .cc-check")
@@ -2432,7 +2544,10 @@
     // ⚡ Nút nhanh giám sát / bỏ giám sát toàn bộ nhóm
     $("ccBtnMonitorAll")?.addEventListener("click", doMonitorAll);
     $("ccBtnUnmonitorAll")?.addEventListener("click", doUnmonitorAll);
-    $("ccSelectAll")?.addEventListener("change", (e) => {
+    $("ccSelectAll")?.addEventListener("change", async (e) => {
+      // ⚠️ Bảng render theo LÔ (bất đồng bộ) → chờ render xong để tick
+      //    được đủ mọi dòng, không bỏ sót dòng chưa kịp chèn vào DOM.
+      await renderAll();
       document
         .querySelectorAll("#ccTableBody .cc-check")
         .forEach((cb) => (cb.checked = e.target.checked));

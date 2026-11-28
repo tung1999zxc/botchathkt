@@ -85,6 +85,7 @@
   };
 
   const SCAN_INTERVAL_MINUTES = 1; // chu kỳ alarm (Chrome tối thiểu 1 phút)
+  const GRAPH_MAX_PAGES = 20; // trần số trang phân trang khi gọi Meta Graph API
   const SCAN_INTERVAL_MS = 60 * 1000;
   const MAX_ROWS = 2000; // trần số dòng nhóm trong cache
   const MAX_LOGS = 100;
@@ -825,7 +826,7 @@
   /* ------------------------------------------------------------------
    * GỌI META GRAPH API
    * ---------------------------------------------------------------- */
-  async function graphGet(url) {
+  async function graphGetOnce(url) {
     const res = await fetch(url);
     let data = {};
     try {
@@ -834,6 +835,38 @@
       data = {};
     }
     return data;
+  }
+
+  async function graphGet(url) {
+    const first = await graphGetOnce(url);
+    if (!first || first.error) return first;
+    const next = first.paging && first.paging.next;
+    if (!next || !Array.isArray(first.data) || !first.data.length) {
+      return first;
+    }
+    const all = first.data.slice();
+    let cursor = next;
+    let pages = 1;
+    while (cursor && pages < GRAPH_MAX_PAGES) {
+      const page = await graphGetOnce(cursor);
+      if (!page || page.error) break;
+      if (Array.isArray(page.data)) all.push(...page.data);
+      cursor = page.paging && page.paging.next;
+      pages++;
+    }
+    if (cursor) {
+      console.warn(
+        `[CAMP CORE] ⚠️ Dừng phân trang sau ${GRAPH_MAX_PAGES} trang — có thể còn dữ liệu chưa tải.`,
+      );
+    }
+    if (all.length !== first.data.length) {
+      console.log(
+        `[CAMP CORE] 📄 Phân trang: ${first.data.length} → ${all.length} bản ghi (${pages} trang).`,
+      );
+    }
+    first.data = all;
+    first.paging = { cursors: {} };
+    return first;
   }
 
   async function setAdsetStatus(token, adsetId, status) {
@@ -1078,6 +1111,10 @@
     return name;
   }
 
+  // Trạng thái chiến dịch được coi là "đang bật" (đang chạy thật).
+  // Dùng chung cho filter API + lọc tay trong JS để KHÔNG lệch nhau.
+  const ACTIVE_STATES = ["ACTIVE", "WITH_ISSUES", "IN_PROCESS"];
+
   /**
    * Lấy danh sách CHIẾN DỊCH ĐANG BẬT của 1 tài khoản.
    *
@@ -1095,11 +1132,13 @@
    */
   async function fetchActiveCampaigns(token, accountId) {
     const out = [];
-    const ACTIVE_STATES = ["ACTIVE", "WITH_ISSUES", "IN_PROCESS"];
     try {
+      // ⚠️ Filter PHẢI khớp ACTIVE_STATES, nếu không chiến dịch ở trạng thái
+      //    WITH_ISSUES / IN_PROCESS sẽ không có trong danh sách → nhóm của nó
+      //    bị lọc mất (mất chức năng theo dõi).
       const filtering = encodeURIComponent(
         JSON.stringify([
-          { field: "effective_status", operator: "IN", value: ["ACTIVE"] },
+          { field: "effective_status", operator: "IN", value: ACTIVE_STATES },
         ]),
       );
       const baseUrl =
@@ -1228,30 +1267,50 @@
 
       if (activeCampaignIds.length) {
         // ---- BƯỚC 2a: quét adsets CHỈ thuộc CD đang bật (tối ưu API) ----
-        const campaignFilter = encodeURIComponent(
-          JSON.stringify([
-            {
-              field: "campaign_id",
-              operator: "IN",
-              value: activeCampaignIds.slice(0, 500),
-            },
-          ]),
-        );
-        data = await graphGet(
-          `${baseUrl}&filtering=${campaignFilter}&access_token=${encodeURIComponent(token)}`,
-        );
-        if (data?.error) {
-          console.warn(
-            `[CAMP CORE] ⚠️ Filter campaign_id bị từ chối (${data.error.message}) → fallback.`,
+        // ⚠️ Chia nhỏ danh sách campaign để tránh URL quá dài (Meta giới hạn
+        //    ~2.000 ký tự cho query string). 500 ID ≈ 9.000 ký tự → chắc chắn
+        //    vượt giới hạn. Dùng 100 ID/lần (≈1.800 ký tự) → an toàn.
+        const CAMPAIGN_IDS_PER_CALL = 100;
+        const chunks = [];
+        for (let i = 0; i < activeCampaignIds.length; i += CAMPAIGN_IDS_PER_CALL) {
+          chunks.push(activeCampaignIds.slice(i, i + CAMPAIGN_IDS_PER_CALL));
+        }
+
+        const collected = [];
+        let anyOk = false;
+        for (const chunk of chunks) {
+          const campaignFilter = encodeURIComponent(
+            JSON.stringify([
+              {
+                field: "campaign_id",
+                operator: "IN",
+                value: chunk,
+              },
+            ]),
           );
-          data = null;
-        } else if (!data?.data?.length) {
-          // ⚠️ API trả RỖNG (không phải lỗi) → có thể filter sai
-          //    → thử fallback để KHÔNG bỏ sót nhóm.
-          console.warn(
-            `[CAMP CORE] ⚠️ Filter campaign_id trả về 0 nhóm → fallback quét tất cả.`,
+          const page = await graphGet(
+            `${baseUrl}&filtering=${campaignFilter}&access_token=${encodeURIComponent(token)}`,
           );
-          data = null;
+          if (page?.error) {
+            console.warn(
+              `[CAMP CORE] ⚠️ Filter campaign_id bị từ chối (${page.error.message}) → fallback.`,
+            );
+            break;
+          }
+          anyOk = true;
+          // ⚠️ Chunk RỖNG là chuyện bình thường (chiến dịch đó không có adset
+          //    ACTIVE/PAUSED) → KHÔNG break, vẫn phải quét các chunk còn lại.
+          if (Array.isArray(page?.data) && page.data.length) {
+            collected.push(...page.data);
+          }
+        }
+        if (anyOk && collected.length) {
+          data = { data: collected };
+        } else if (anyOk && !collected.length) {
+          // Tất cả chunk đều rỗng → filter có thể sai → fallback quét tất cả
+          console.warn(
+            `[CAMP CORE] ⚠️ Filter campaign_id trả về 0 nhóm ở mọi chunk → fallback quét tất cả.`,
+          );
         }
       } else {
         console.log(
@@ -1297,7 +1356,10 @@
         if (campaignsOk) {
           if (!cid || !campaignMap.has(cid)) continue;
         } else {
-          if (campState && campState !== "ACTIVE") continue;
+          // ⚠️ Phải khớp ACTIVE_STATES (ACTIVE / WITH_ISSUES / IN_PROCESS) —
+          //    nếu chỉ so "ACTIVE" thì nhóm của chiến dịch đang chạy nhưng có
+          //    cảnh báo sẽ bị loại oan.
+          if (campState && !ACTIVE_STATES.includes(campState)) continue;
         }
 
         const ins = adset.insights ? adset.insights.data[0] : null;
@@ -1355,9 +1417,15 @@
           optimizationGoal: adset.optimization_goal || "",
           effectiveStatus: adset.effective_status || adset.status || "",
           isPaused: (adset.effective_status || adset.status) === "PAUSED",
-          isCampaignActive:
-            (adset.campaign?.effective_status || adset.campaign?.status) ===
-            "ACTIVE",
+          // ⚠️ Phải dùng ACTIVE_STATES (ACTIVE / WITH_ISSUES / IN_PROCESS) —
+          //    nếu so cứng "ACTIVE" thì nhóm thuộc chiến dịch đang chạy nhưng
+          //    có cảnh báo sẽ bị coi là "CD đã tắt" → bị bỏ qua ở bước
+          //    tắt/bật lại → mất chức năng theo dõi.
+          isCampaignActive: ACTIVE_STATES.includes(
+            String(
+              adset.campaign?.effective_status || adset.campaign?.status || "",
+            ).toUpperCase(),
+          ),
           dailyBudget: adset.daily_budget || 0,
           lifetimeBudget: adset.lifetime_budget || 0,
           metrics,
@@ -2395,6 +2463,8 @@
     setCcState,
     // tên tài khoản (cache RAM)
     getAccountName,
+    // gọi Meta Graph API (có phân trang tự động)
+    graphGet,
     // danh sách chiến dịch đang bật (dùng để lọc quét)
     fetchActiveCampaigns,
     getAutoPauseState,

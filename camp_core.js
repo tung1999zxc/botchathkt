@@ -1869,6 +1869,7 @@
       useCpl: !!s.useCpl,
       useCpc: !!s.useCpc,
       useCpcCombo: !!s.useCpcCombo,
+      useCpm: !!s.useCpm,
     };
   }
 
@@ -1941,6 +1942,7 @@
         useCpcCombo: !!(
           ccState.settings?.useCpcCombo || apState.useCpcCombo
         ),
+        useCpm: !!(ccState.settings?.useCpm || apState.useCpm),
       };
 
       // (I) SANG NGÀY MỚI — RESET MỐC SO SÁNH + ĐƯA NGƯỠNG RIÊNG VỀ NGƯỠNG CHUNG.
@@ -2111,12 +2113,14 @@
           const priceBreached =
             row.resultCount === 0 || row.price > lim.maxPrice;
           const spendOk = row.spend > lim.maxSpend;
-          const cpmOk = row.cpm > lim.maxCpm;
+          // CPM chỉ là điều kiện khi bật chế độ "Kết hợp CPM"
+          const cpmOk = !settings.useCpm || row.cpm > lim.maxCpm;
           const cpcOk = row.cpcNum === 0 || row.cpcNum > lim.maxCpc;
 
-          const breached = settings.useCpcCombo
-            ? spendOk && priceBreached && cpcOk && cpmOk
-            : spendOk && priceBreached && cpmOk;
+          // Mặc định: 2 điều kiện (tiêu + giá).
+          // Bật "Kết hợp CPM" → +CPM. Bật "Kết hợp CPC" → +CPC.
+          const breached =
+            spendOk && priceBreached && cpmOk && (settings.useCpcCombo ? cpcOk : true);
           if (!breached) continue;
 
           const res3 = await setAdsetStatus(token, row.adsetId, "PAUSED");
@@ -2132,8 +2136,12 @@
           }
 
           paused++;
+          const condCount =
+            2 +
+            (settings.useCpcCombo ? 1 : 0) +
+            (settings.useCpm ? 1 : 0);
           const modeTag = settings.useCpcCombo
-            ? "KẾT HỢP CPC (4 điều kiện)"
+            ? `KẾT HỢP CPC (${condCount} điều kiện)`
             : settings.useCpc
               ? "CPC (Click Link)"
               : settings.useCpl
@@ -2145,7 +2153,9 @@
             (settings.useCpcCombo
               ? ` · CPC ${money(row.cpcNum)} > ${money(lim.maxCpc)}`
               : "") +
-            ` · CPM ${money(Math.floor(row.cpm))} > ${money(lim.maxCpm)}`;
+            (settings.useCpm
+              ? ` · CPM ${money(Math.floor(row.cpm))} > ${money(lim.maxCpm)}`
+              : "");
 
           newlyPaused.push({
             adsetId: String(row.adsetId),
@@ -2189,7 +2199,9 @@
               (settings.useCpcCombo
                 ? `- CPC: ${money(row.cpcNum)} đ (ngưỡng ${money(lim.maxCpc)} đ)\n`
                 : "") +
-              `- CPM: ${money(Math.floor(row.cpm))} đ (ngưỡng ${money(lim.maxCpm)} đ)\n` +
+              (settings.useCpm
+                ? `- CPM: ${money(Math.floor(row.cpm))} đ (ngưỡng ${money(lim.maxCpm)} đ)\n`
+                : "") +
               `- Lý do: <b>${reason}</b>`,
           );
         }

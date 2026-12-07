@@ -58,6 +58,28 @@ window.updateTokenChip = function (state, text) {
   chip.innerHTML = `<span class="dot"></span> ${text}`;
 };
 
+/* ================================================================
+   ⏳ OVERLAY LOADING DÙNG CHUNG (toàn trang)
+   - showGlobalLoading(text, sub) : hiện overlay toàn màn hình
+   - hideGlobalLoading()          : ẩn overlay
+   - Dùng cho: nút QUÉT ĐANG CHẠY, nút TẢI DANH SÁCH NHÓM, ...
+   ================================================================ */
+window.showGlobalLoading = function (text, sub) {
+  const overlay = document.getElementById("globalLoadingOverlay");
+  if (!overlay) return;
+  const t = document.getElementById("globalLoadingText");
+  const s = document.getElementById("globalLoadingSub");
+  if (t && text) t.textContent = text;
+  if (s) s.textContent = sub || "Vui lòng không đóng trang trong lúc xử lý.";
+  overlay.classList.add("show");
+};
+
+window.hideGlobalLoading = function () {
+  document
+    .getElementById("globalLoadingOverlay")
+    ?.classList.remove("show");
+};
+
 window.getHieuQuaCount = function (insights, optimization_goal) {
   if (!insights || !insights.actions) return 0;
 
@@ -499,8 +521,9 @@ try {
  * -------------------------------------------------------------------------
  * - useCpl      : dùng CPL (hội thoại inbox) làm chỉ số giá chính
  * - useCpc      : dùng CPC (click link) làm chỉ số giá chính (loại trừ với combo)
- * - useCpcCombo : "Kết hợp CPC" — CPC là điều kiện RIÊNG (ngưỡng maxCpc),
- *                 cần đủ 4 điều kiện mới tắt camp.
+ * - useCpcCombo : "Kết hợp CPC" — CPC là điều kiện RIÊNG (ngưỡng maxCpc).
+ * - useCpm      : "Kết hợp CPM" — CPM là điều kiện RIÊNG (ngưỡng maxCpm).
+ *                 Mặc định (không tích gì) → chỉ 2 điều kiện: tiêu + giá.
  * ========================================================================= */
 window.getModeFlags = function () {
   const read = (id) => document.getElementById(id)?.checked === true;
@@ -510,7 +533,9 @@ window.getModeFlags = function () {
     read("apUseCpc") || window.autoPauseConfig?.useCpc === true;
   const useCpcCombo =
     read("apUseCpcCombo") || window.autoPauseConfig?.useCpcCombo === true;
-  return { useCpl, useCpc, useCpcCombo };
+  const useCpm =
+    read("apUseCpm") || window.autoPauseConfig?.useCpm === true;
+  return { useCpl, useCpc, useCpcCombo, useCpm };
 };
 
 /** Đọc ngưỡng CPC toàn cục (ô apMaxCpc / ccMaxCpc) */
@@ -726,7 +751,13 @@ window.saveLocalConfig = function (adsetId, btn) {
 
   const maxSpend = readLim(".local-spend", globalSpend);
   const maxPrice = readLim(".local-price", globalPrice);
-  const maxCpm = readLim(".local-cpm", globalCpm);
+  // Ô CPM (chế độ "Kết hợp CPM") — có thể không tồn tại nếu đang ẩn.
+  // Không có ô → giữ ngưỡng CPM đã lưu, nếu chưa có thì lấy ngưỡng chung
+  // (tránh ghi 0 → sau này bật combo sẽ luôn coi là vượt ngưỡng).
+  const cpmInput = row.querySelector(".local-cpm");
+  const maxCpm = cpmInput
+    ? readLim(".local-cpm", globalCpm)
+    : parseFloat(window.localConfigs[adsetId]?.maxCpm) || globalCpm;
   // Ô CPC (chế độ "Kết hợp CPC") — có thể không tồn tại nếu đang ẩn.
   // Nếu không có ô → giữ ngưỡng CPC đã lưu, nếu chưa có thì lấy ngưỡng chung
   // (tránh ghi 0 → sau này bật combo sẽ luôn coi là vượt ngưỡng).
@@ -770,8 +801,8 @@ window.saveLocalConfig = function (adsetId, btn) {
     // Update config hiện tại
     window.localConfigs[adsetId].maxSpend = maxSpend;
     window.localConfigs[adsetId].maxPrice = maxPrice;
-    window.localConfigs[adsetId].maxCpm = maxCpm;
-    if (cpcInput) window.localConfigs[adsetId].maxCpc = maxCpc;
+    if (cpmInput) window.localConfigs[adsetId].maxCpm = maxCpm;
+    window.localConfigs[adsetId].maxCpc = maxCpc;
 
     // (K) Cập nhật cờ "user đã tự đặt ngưỡng riêng" (xem giải thích ở trên)
     if (isCustom) window.localConfigs[adsetId].__custom = true;
@@ -853,7 +884,8 @@ window.resetLocalConfig = function (adsetId, btn) {
   // Update UI
   row.querySelector(".local-spend").value = config.maxSpend;
   row.querySelector(".local-price").value = config.maxPrice;
-  row.querySelector(".local-cpm").value = config.maxCpm;
+  const cpmInputReset = row.querySelector(".local-cpm");
+  if (cpmInputReset) cpmInputReset.value = config.maxCpm;
   const cpcInput = row.querySelector(".local-cpc");
   if (cpcInput) cpcInput.value = config.maxCpc;
 
@@ -1900,6 +1932,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (isValid) mergedData[id] = val;
         else delete mergedData[id];
 
+        // ⭐ Đồng bộ tham chiếu để cảnh báo sắp hết tiền dùng số liệu mới nhất
+        savedPrepayDataRef = mergedData;
+
         chrome.storage.local.set({ prepayData: mergedData }, () => {
           // Cập nhật số dư hiển thị ngay (LÕI CHUẨN: Nạp - [Tiêu * 1.1])
           const balEl = document.getElementById(`bal-${id}`);
@@ -1947,7 +1982,195 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (input) {
         e.preventDefault();
         input.blur(); // blur => tự động lưu
+        return;
       }
+      // Ô ngưỡng cảnh báo → Enter cũng blur để lưu
+      const thInput = e.target?.closest?.(".lowbal-threshold");
+      if (thInput) {
+        e.preventDefault();
+        thInput.blur();
+      }
+    });
+
+    /* =================================================================
+     * 🔔 CẢNH BÁO "TÀI KHOẢN SẮP HẾT TIỀN" (tuỳ chọn từng tài khoản)
+     * -----------------------------------------------------------------
+     * Mỗi tài khoản có:
+     *   - 1 checkbox : bật/tắt cảnh báo cho tài khoản này
+     *   - 1 ô nhập   : ngưỡng cảnh báo (đ), mặc định 10.000
+     *
+     * ⭐ Điều kiện gửi Telegram:
+     *    checkbox BẬT  AND  số dư < ngưỡng
+     *
+     * ⭐ Số dư dùng công thức NỘI BỘ (giống hệt số đang hiển thị):
+     *    balance = tiềnNạp − (tiêuHômNay × 1.1)
+     *
+     * ⭐ TK chưa nhập tiền nạp → BỎ QUA (không gửi cảnh báo).
+     *
+     * ⭐ Gửi lại mỗi lần quét (1 phút) khi TK vẫn dưới ngưỡng.
+     *
+     * Lưu trữ: chrome.storage.local → key "lowBalAlertConfig"
+     *           { [accountId]: { on: true|false, threshold: 10000 } }
+     * ================================================================= */
+    const LOW_BAL_DEFAULT_THRESHOLD = 10000;
+    const LOW_BAL_KEY = "lowBalAlertConfig";
+
+    // ⭐ Tham chiếu tới dữ liệu tiền nạp mới nhất (được cập nhật mỗi lần quét)
+    let savedPrepayDataRef = {};
+
+    // ⭐ Cấu hình cảnh báo sắp hết tiền (đọc từ storage mỗi lần quét)
+    let lowBalAlertConfigRef = {};
+
+    // Đọc cấu hình cảnh báo từ storage
+    const loadLowBalConfig = async () => {
+      try {
+        const res = await chrome.storage.local.get([LOW_BAL_KEY]);
+        return res?.[LOW_BAL_KEY] || {};
+      } catch (e) {
+        return {};
+      }
+    };
+
+    // Lưu cấu hình cảnh báo xuống storage
+    const saveLowBalConfig = async (config) => {
+      try {
+        await chrome.storage.local.set({ [LOW_BAL_KEY]: config });
+      } catch (e) {
+        /* bỏ qua */
+      }
+    };
+
+    // Lấy ngưỡng của 1 tài khoản (fallback về mặc định)
+    const lowBalThresholdOf = (cfg, id) => {
+      const item = cfg?.[id];
+      const th = Number(item?.threshold);
+      return Number.isFinite(th) && th >= 0 ? th : LOW_BAL_DEFAULT_THRESHOLD;
+    };
+
+    // ⭐ Gửi cảnh báo Telegram cho 1 tài khoản (nếu đang bật & dưới ngưỡng)
+    //    acc: { accountId, accountName, groups, todaySpend }
+    const sendLowBalanceAlert = async (acc, calcBalance, threshold, cfg) => {
+      const id = acc.accountId;
+      const now = Date.now();
+
+      // Chống spam: tối đa 1 lần / 60s cho cùng 1 tài khoản
+      if (!window.alertLowBalCache) window.alertLowBalCache = {};
+      const last = window.alertLowBalCache[id];
+      if (last && now - last < 60000) return;
+      window.alertLowBalCache[id] = now;
+
+      const activeGroups = (acc.groups || []).filter(
+        (g) => !g.isPaused && g.isCampaignActive,
+      );
+      let groupText = "Không có nhóm đang chạy";
+      if (activeGroups.length > 0) {
+        groupText = activeGroups
+          .map(
+            (g) =>
+              `- Nhóm: ${g.name}\n` +
+              `- Đã tiêu: ${Number(g.spend).toLocaleString("vi-VN")} đ\n` +
+              `- Giá KQ: ${Number(g.price).toLocaleString("vi-VN")} đ\n` +
+              `- SL mess: ${Math.round(g.resultCount).toLocaleString("vi-VN")}`,
+          )
+          .join("\n----------------------\n");
+      }
+
+      await sendTelegramAlert(
+        `⚠️ <b>SẾP ƠI, TÀI KHOẢN SẮP HẾT TIỀN!</b> ⚠️\n` +
+          `- TK: ${acc.accountName}\n` +
+          `- ID: <code>${id}</code>\n` +
+          `- Dư hiện tại: ${Math.round(calcBalance).toLocaleString("vi-VN")} đ\n` +
+          `- Ngưỡng cảnh báo: ${Math.round(threshold).toLocaleString("vi-VN")} đ\n\n` +
+          `📊 <b>Nhóm đang chạy:</b>\n${groupText}\n\n` +
+          `👉 <i>Reply (Trả lời) tin nhắn này kèm số tiền nạp thêm để tự động cộng!</i>`,
+      );
+    };
+
+    // ⭐ Đọc số dư hiện tại của 1 tài khoản từ ô tiền nạp + tiêu hôm nay
+    const getAccountBalance = (id, todaySpend) => {
+      const savedRecharge = savedPrepayDataRef[id] || "";
+      if (!savedRecharge) return null; // chưa nhập tiền nạp → bỏ qua
+      const actualRecharge = parseFloat(savedRecharge);
+      if (!Number.isFinite(actualRecharge)) return null;
+      return actualRecharge - todaySpend * 1.1;
+    };
+
+    // ⭐ Xử lý khi bật/tắt checkbox hoặc đổi ngưỡng
+    const handleLowBalToggle = async (accountId, isOn, threshold) => {
+      const cfg = await loadLowBalConfig();
+      cfg[accountId] = {
+        on: !!isOn,
+        threshold: Number.isFinite(Number(threshold))
+          ? Number(threshold)
+          : LOW_BAL_DEFAULT_THRESHOLD,
+      };
+      await saveLowBalConfig(cfg);
+      // ⭐ Cập nhật cache trong RAM để lần render sau dùng đúng cấu hình
+      lowBalAlertConfigRef = cfg;
+
+      // Nếu vừa BẬT → kiểm tra ngay số dư, dưới ngưỡng thì gửi cảnh báo
+      if (isOn) {
+        const todaySpend = Number(
+          document
+            .querySelector(`.prepay-input[data-id="${CSS.escape(accountId)}"]`)
+            ?.getAttribute("data-spend") || 0,
+        );
+        const balance = getAccountBalance(accountId, todaySpend);
+        if (balance !== null && balance < cfg[accountId].threshold) {
+          const acc = {
+            accountId,
+            accountName: document
+              .querySelector(`.billing-item [data-bal-name="${CSS.escape(accountId)}"]`)
+              ?.textContent?.trim() || accountId,
+            groups: [],
+            todaySpend,
+          };
+          await sendLowBalanceAlert(
+            acc,
+            balance,
+            cfg[accountId].threshold,
+            cfg,
+          );
+        }
+      }
+    };
+
+    // ⭐ Lưu ngưỡng khi blur ô nhập
+    const saveLowBalThreshold = async (accountId, threshold) => {
+      const cfg = await loadLowBalConfig();
+      const cur = cfg[accountId] || { on: false };
+      const val = parseFloat(threshold);
+      cur.threshold =
+        threshold === "" || !Number.isFinite(val) || val < 0
+          ? LOW_BAL_DEFAULT_THRESHOLD
+          : val;
+      cfg[accountId] = cur;
+      await saveLowBalConfig(cfg);
+      // ⭐ Cập nhật cache trong RAM
+      lowBalAlertConfigRef = cfg;
+    };
+
+    // Event delegation: checkbox cảnh báo
+    billingListEl?.addEventListener("change", (e) => {
+      const box = e.target?.closest?.(".lowbal-check");
+      if (!box) return;
+      const id = box.getAttribute("data-id");
+      if (!id) return;
+      const thInput = document.querySelector(
+        `.lowbal-threshold[data-id="${CSS.escape(id)}"]`,
+      );
+      handleLowBalToggle(id, box.checked, thInput?.value);
+    });
+
+    // Event delegation: lưu ngưỡng khi blur / Enter
+    billingListEl?.addEventListener("focusout", async (e) => {
+      const thInput = e.target?.closest?.(".lowbal-threshold");
+      if (!thInput) return;
+      const id = thInput.getAttribute("data-id");
+      await saveLowBalThreshold(id, thInput.value);
+      // Chuẩn hoá lại giá trị hiển thị (rỗng / sai → về mặc định 10.000)
+      const cfg = await loadLowBalConfig();
+      thInput.value = String(lowBalThresholdOf(cfg, id));
     });
 
     function getCleanIds(rawString) {
@@ -2264,13 +2487,19 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       const modeFlags = window.getModeFlags
         ? window.getModeFlags()
-        : { useCpl: false, useCpc: false, useCpcCombo: false };
+        : { useCpl: false, useCpc: false, useCpcCombo: false, useCpm: false };
       const useCpl = modeFlags.useCpl;
       const useCpc = modeFlags.useCpc;
       const useCpcCombo = modeFlags.useCpcCombo;
+      const useCpm = modeFlags.useCpm;
 
       const savedPrepayData = (await chrome.storage.local.get(["prepayData"]))
         .prepayData || {};
+      // ⭐ Giữ tham chiếu để các hàm cảnh báo sắp hết tiền đọc được
+      savedPrepayDataRef = savedPrepayData;
+
+      // ⭐ Đọc cấu hình cảnh báo "sắp hết tiền" (checkbox + ngưỡng mỗi TK)
+      lowBalAlertConfigRef = await loadLowBalConfig();
 
       // Gom nhóm theo tài khoản (để hiển thị quỹ + cảnh báo tiền)
       //
@@ -2401,6 +2630,11 @@ document.addEventListener("DOMContentLoaded", async () => {
             const cpcInputHtml = comboOn
               ? `<input type="number" class="local-cpc" placeholder="CPC" title="Ngưỡng CPC (chế độ Kết hợp CPC)" style="width:60px; border:1px solid #e0a458; border-radius:4px;" value="${localDisplay.maxCpc || globalMaxCpc}">`
               : "";
+            // Ô CPM (chế độ "Kết hợp CPM") — chỉ hiện khi bật chế độ combo CPM
+            const cpmOn = !!useCpm;
+            const cpmInputHtml = cpmOn
+              ? `<input type="number" class="local-cpm" placeholder="CPM" title="Ngưỡng CPM (chế độ Kết hợp CPM)" style="width:55px; border:1px solid #b39ddb; border-radius:4px;" value="${localDisplay.maxCpm || globalMaxCpm}">`
+              : "";
 
             const configCol = `
                             <td>
@@ -2408,7 +2642,7 @@ document.addEventListener("DOMContentLoaded", async () => {
                                     <input type="number" class="local-spend" placeholder="Tiền" title="Ngưỡng tiêu" style="width:55px; border:1px solid #ddd;" value="${localDisplay.maxSpend || globalMaxSpend}">
                                     <input type="number" class="local-price" placeholder="Giá" title="Ngưỡng giá (CPR/CPL/CPC)" style="width:90px; border:1px solid #ddd;" value="${localDisplay.maxPrice || localDisplay.maxCpr || globalMaxPrice}">
                                     ${cpcInputHtml}
-                                    <input type="number" class="local-cpm" placeholder="CPM" title="Ngưỡng CPM" style="width:55px; border:1px solid #ddd;" value="${localDisplay.maxCpm || globalMaxCpm}">
+                                    ${cpmInputHtml}
                                  <button class="btn-save-local" data-id="${adset.adsetId}" style="padding: 4px 8px; font-size: 11px; cursor: pointer; background: #1877f2; color: #fff; border: none; border-radius: 4px;">Lưu</button>
                                   <button
     class="btn-reset-local"
@@ -2469,7 +2703,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           const noScanData = !acc.hasScanData;
 
           const savedRecharge = savedPrepayData[id] || "";
-          inputHtml = `<input type="number" class="prepay-input" data-id="${id}" data-spend="${todaySpend}" value="${savedRecharge}" placeholder="Tổng nạp..." title="Nhập tổng tiền nạp hôm nay">`;
+          inputHtml = `<input type="number" class="prepay-input" data-id="${id}" data-spend="${todaySpend}" data-scan="${noScanData ? "0" : "1"}" value="${savedRecharge}" placeholder="Tổng nạp..." title="Nhập tổng tiền nạp hôm nay">`;
 
           if (noScanData) {
             // Chưa quét được dữ liệu → hiện rõ trạng thái thay vì im lặng biến mất
@@ -2484,55 +2718,52 @@ document.addEventListener("DOMContentLoaded", async () => {
               ) + " đ";
             if (calcBalance < 0) balanceColor = "#fa383e";
 
-            // ---- Gửi Telegram cảnh báo sắp hết tiền ----
-            if (calcBalance < 10000) {
-              if (!window.alertLowBalCache) window.alertLowBalCache = {};
-              const now = Date.now();
-              if (
-                !window.alertLowBalCache[id] ||
-                now - window.alertLowBalCache[id] > 60000
-              ) {
-                window.alertLowBalCache[id] = now;
-
-                const activeGroups = acc.groups.filter(
-                  (g) => !g.isPaused && g.isCampaignActive,
-                );
-                let groupText = "Không có nhóm đang chạy";
-                if (activeGroups.length > 0) {
-                  groupText = activeGroups
-                    .map(
-                      (g) =>
-                        `- Nhóm: ${g.name}\n` +
-                        `- Đã tiêu: ${Number(g.spend).toLocaleString("vi-VN")} đ\n` +
-                        `- Giá KQ: ${Number(g.price).toLocaleString("vi-VN")} đ\n` +
-                        `- SL mess: ${Math.round(g.resultCount).toLocaleString("vi-VN")}`,
-                    )
-                    .join("\n----------------------\n");
-                }
-
-                sendTelegramAlert(
-                  `⚠️ <b>SẾP ƠI, TÀI KHOẢN SẮP HẾT TIỀN!</b> ⚠️\n` +
-                    `- TK: ${accountName}\n` +
-                    `- ID: <code>${id}</code>\n` +
-                    `- Dư hiện tại: ${Math.round(calcBalance).toLocaleString("vi-VN")} đ\n\n` +
-                    `📊 <b>Nhóm đang chạy:</b>\n${groupText}\n\n` +
-                    `👉 <i>Reply (Trả lời) tin nhắn này kèm số tiền nạp thêm để tự động cộng!</i>`,
-                );
-              }
+            // ---- 🔔 Gửi Telegram cảnh báo sắp hết tiền (tuỳ chọn theo TK) ----
+            // Điều kiện: checkbox BẬT  AND  số dư < ngưỡng
+            // Gửi lại mỗi lần quét (1 phút) — chống spam 60s/cache.
+            const lowBalCfgNow = lowBalAlertConfigRef || {};
+            const lowBalOn = !!lowBalCfgNow[id]?.on;
+            const lowBalThreshold = lowBalThresholdOf(lowBalCfgNow, id);
+            if (lowBalOn && calcBalance < lowBalThreshold) {
+              sendLowBalanceAlert(
+                {
+                  accountId: id,
+                  accountName,
+                  groups: acc.groups,
+                  todaySpend,
+                },
+                calcBalance,
+                lowBalThreshold,
+                lowBalCfgNow,
+              );
             }
           } else {
+            // ⚠️ Chưa nhập tiền nạp → BỎ QUA cảnh báo (theo yêu cầu sếp)
             displayBalance = "Nhập tiền ->";
             balanceColor = "#8c939d";
           }
+
+          // ---- 🔔 Checkbox + ô nhập ngưỡng cảnh báo (cạnh tên tài khoản) ----
+          const lowBalCfg = lowBalAlertConfigRef || {};
+          const lowBalOn = !!lowBalCfg[id]?.on;
+          const lowBalThreshold = lowBalThresholdOf(lowBalCfg, id);
+          const lowBalHtml = `
+            <div class="lowbal-wrap">
+              <input type="checkbox" class="lowbal-check" data-id="${id}" ${lowBalOn ? "checked" : ""} title="Bật cảnh báo Telegram khi tài khoản sắp hết tiền" />
+              <span class="lowbal-label">🔔 &lt; ngưỡng</span>
+              <input type="number" class="lowbal-threshold" data-id="${id}" value="${lowBalThreshold}" min="0" step="1000" title="Ngưỡng cảnh báo (đ)" />
+              <span class="lowbal-label">đ</span>
+            </div>`;
 
           const directBillingUrl = `https://www.facebook.com/ads/manager/billing/transactions/?act=${rawAccountId}`;
           if (billingList) {
             billingHtml += `
                     <div class="billing-item" style="flex-wrap: wrap;">
                         <div style="flex: 1; min-width: 120px;">
-                            <span style="font-size:11px; color:#606770">${accountName}</span>
+                            <span style="font-size:11px; color:#606770" data-bal-name="${id}">${accountName}</span>
                             <span class="billing-balance" id="bal-${id}" style="color: ${balanceColor};">${displayBalance}</span>
                             <div style="font-size: 10px; color: #8c939d; margin-top: 2px;">${noScanData ? "Chưa quét được dữ liệu tài khoản" : `Đã tiêu hôm nay: ${new Intl.NumberFormat("vi-VN").format(Math.round(todaySpend))} đ`}</div>
+                            ${lowBalHtml}
                         </div>
                         <div style="display: flex; align-items: center; gap: 5px;">
                             ${inputHtml}
@@ -2579,12 +2810,44 @@ document.addEventListener("DOMContentLoaded", async () => {
      *   - Số nhóm / số nhóm đang chạy / chi tiêu hôm nay (tính từ cache
      *     adsets của background — KHÔNG gọi thêm API)
      *   - NÚT TẮT CHIẾN DỊCH (POST status=PAUSED lên Meta Graph API)
+     *   - ⭐ CHECKBOX chọn chiến dịch + TẮT HÀNG LOẠT (bulk pause)
      *
-     * ⭐ KHÔNG theo dõi "ngày tiêu gần nhất" / "số ngày chưa tiêu tiền"
+     * ⭐ KHÔNG theo dõi "ngày tiêu gần nhất" / "số ngày chưa tiêu tiền
      *    vì cần gọi API insights theo ngày (tốn API). Đã bỏ.
      *
      * Nguồn dữ liệu: rows cache của background (camp_core_state).
      * ================================================================= */
+
+    // ⭐ Set các chiến dịch đang được chọn (để giữ chọn khi re-render bảng)
+    const selectedCampaignIds = new Set();
+
+    // ⭐ Set các chiến dịch ĐÃ TẮT trong phiên này → ẩn khỏi bảng ngay
+    //    (không phụ thuộc background đã quét lại hay chưa)
+    const bulkPausedCampaignIds = new Set();
+
+    // Đồng bộ nút "TẮT HÀNG LOẠT" + số lượng đang chọn
+    const updateCampaignSelectionUI = () => {
+      const count = selectedCampaignIds.size;
+      const bulkBtn = document.getElementById("campaignBulkPauseBtn");
+      if (bulkBtn) {
+        bulkBtn.disabled = count === 0;
+        // Hiện số lượng đang chọn ngay trên nút (gọn — không cần span riêng)
+        bulkBtn.innerHTML = `⛔ TẮT HÀNG LOẠT${count > 0 ? ` (${count})` : ""}`;
+      }
+      const allBox = document.getElementById("campaignSelectAllBox");
+      const boxes = document.querySelectorAll(
+        "#campaignStatusTableBody .camp-select-box",
+      );
+      if (allBox && boxes.length) {
+        const checkedCount = [...boxes].filter((b) => b.checked).length;
+        allBox.checked = checkedCount > 0 && checkedCount === boxes.length;
+        allBox.indeterminate = checkedCount > 0 && checkedCount < boxes.length;
+      } else if (allBox) {
+        allBox.checked = false;
+        allBox.indeterminate = false;
+      }
+    };
+    window.updateCampaignSelectionUI = updateCampaignSelectionUI;
 
     const escapeHtml = (s) =>
       String(s == null ? "" : s).replace(
@@ -2610,7 +2873,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         /* bỏ qua */
       }
       if (!core) {
-        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:#8c939d;">Chưa có dữ liệu.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color:#8c939d;">Chưa có dữ liệu.</td></tr>`;
         return;
       }
 
@@ -2651,8 +2914,19 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (st && st !== "ACTIVE") byCampaign.delete(cid);
       }
 
+      // ⚠️ Lọc bỏ chiến dịch vừa được tắt hàng loạt (đã tắt thành công)
+      for (const cid of [...byCampaign.keys()]) {
+        if (bulkPausedCampaignIds.has(cid)) byCampaign.delete(cid);
+      }
+
+      // ⭐ Dọn lựa chọn cũ (chiến dịch đã biến mất / đã tắt) khỏi set
+      for (const cid of [...selectedCampaignIds]) {
+        if (!byCampaign.has(cid)) selectedCampaignIds.delete(cid);
+      }
+
       if (!byCampaign.size) {
-        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:#8c939d;">Chưa có dữ liệu — hãy bấm "QUÉT" để lấy dữ liệu chiến dịch.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color:#8c939d;">Chưa có dữ liệu — hãy bấm "QUÉT" để lấy dữ liệu chiến dịch.</td></tr>`;
+        updateCampaignSelectionUI();
         return;
       }
 
@@ -2678,6 +2952,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
         rowChunks.push(`
           <tr>
+            <td style="text-align:center;">
+              <input type="checkbox" class="camp-select-box" data-campaign-id="${escapeHtml(cid)}" ${selectedCampaignIds.has(cid) ? "checked" : ""} style="cursor:pointer;" />
+            </td>
             <td style="font-size:11px; color:#606770;">${escapeHtml(c.accountName)}</td>
             <td style="color:#1877f2; font-size:12px; font-weight:bold;">${escapeHtml(c.campaignName)}</td>
             <td>${statusHtml}</td>
@@ -2689,6 +2966,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       // (B1) Render theo lô — không block UI khi có nhiều chiến dịch.
       await renderRowsChunked(tbody, rowChunks, _nextRenderToken(tbody));
+      updateCampaignSelectionUI();
     };
     window.renderCampaignStatusTable = renderCampaignStatusTable;
 
@@ -2728,6 +3006,8 @@ document.addEventListener("DOMContentLoaded", async () => {
           if (data.success) {
             btn.innerHTML = isPause ? "✅ ĐÃ TẮT" : "✅ ĐÃ BẬT";
             btn.style.background = isPause ? "#8c939d" : "#31a24c";
+            // ⭐ Nếu đã tắt → ẩn chiến dịch khỏi bảng ngay
+            if (isPause) bulkPausedCampaignIds.add(cid);
             // Đồng bộ cache background để các bảng khác cập nhật
             requestBackgroundScan(false);
             setTimeout(() => renderCampaignStatusTable(), 1500);
@@ -2755,10 +3035,144 @@ document.addEventListener("DOMContentLoaded", async () => {
         btn.disabled = true;
         try {
           await requestBackgroundScan(true);
+          // ⭐ Quét lại toàn bộ → xóa danh sách ẩn tạm (dữ liệu mới là chuẩn)
+          bulkPausedCampaignIds.clear();
           await renderCampaignStatusTable();
         } finally {
           btn.innerHTML = oldHtml;
           btn.disabled = false;
+        }
+      });
+
+    /* -----------------------------------------------------------------
+     * ⭐ CHỌN CHIẾN DỊCH + TẮT HÀNG LOẠT
+     * ----------------------------------------------------------------- */
+
+    // Toggle checkbox một chiến dịch
+    document
+      .getElementById("campaignStatusTableBody")
+      ?.addEventListener("change", (e) => {
+        const box = e.target.closest?.(".camp-select-box");
+        if (!box) return;
+        const cid = box.getAttribute("data-campaign-id");
+        if (!cid) return;
+        if (box.checked) selectedCampaignIds.add(cid);
+        else selectedCampaignIds.delete(cid);
+        updateCampaignSelectionUI();
+      });
+
+    // Checkbox "chọn tất cả" ở tiêu đề bảng
+    document
+      .getElementById("campaignSelectAllBox")
+      ?.addEventListener("change", (e) => {
+        const checked = !!e.target.checked;
+        document
+          .querySelectorAll("#campaignStatusTableBody .camp-select-box")
+          .forEach((box) => {
+            box.checked = checked;
+            const cid = box.getAttribute("data-campaign-id");
+            if (!cid) return;
+            if (checked) selectedCampaignIds.add(cid);
+            else selectedCampaignIds.delete(cid);
+          });
+        updateCampaignSelectionUI();
+      });
+
+    // Nút "⛔ TẮT HÀNG LOẠT"
+    document
+      .getElementById("campaignBulkPauseBtn")
+      ?.addEventListener("click", async () => {
+        const ids = [...selectedCampaignIds];
+        if (!ids.length) {
+          alert("⚠️ Chưa chọn chiến dịch nào để tắt!");
+          return;
+        }
+        const token = document.getElementById("tokenInput")?.value || "";
+        if (!token) {
+          alert(
+            "⚠️ Thiếu Access Token — hãy LẤY TOKEN TỰ ĐỘNG trước khi tắt chiến dịch.",
+          );
+          return;
+        }
+        const confirmMsg =
+          "⛔ Xác nhận TẮT HÀNG LOẠT " +
+          ids.length +
+          " chiến dịch?\n\n" +
+          ids.map((id, i) => (i + 1) + ". " + id).join("\n") +
+          "\n\nTất cả nhóm quảng cáo trong các chiến dịch này sẽ ngừng chạy.";
+        if (!confirm(confirmMsg)) return;
+
+        const btn = document.getElementById("campaignBulkPauseBtn");
+        const oldHtml = btn.innerHTML;
+        btn.innerHTML = "⏳ ĐANG TẮT...";
+        btn.disabled = true;
+
+        // ⭐ Hiện overlay loading
+        const overlay = document.getElementById("bulkPauseLoadingOverlay");
+        const ovBar = document.getElementById("bulkPauseLoadingBar");
+        const ovCount = document.getElementById("bulkPauseLoadingCount");
+        const ovSub = document.getElementById("bulkPauseLoadingSub");
+        if (overlay) {
+          overlay.classList.add("show");
+          if (ovBar) ovBar.style.width = "0%";
+          if (ovCount) ovCount.textContent = `0 / ${ids.length}`;
+          if (ovSub)
+            ovSub.textContent = `Đang tắt ${ids.length} chiến dịch — vui lòng không đóng trang.`;
+        }
+
+        const okList = [];
+        const failList = [];
+        for (let i = 0; i < ids.length; i++) {
+          const cid = ids[i];
+          try {
+            const res = await fetch(`https://graph.facebook.com/v20.0/${cid}`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/x-www-form-urlencoded",
+              },
+              body: `status=PAUSED&access_token=${encodeURIComponent(token)}`,
+            });
+            const data = await res.json();
+            if (data.success) okList.push(cid);
+            else
+              failList.push(
+                cid + " — " + (data.error ? data.error.message : "lỗi không rõ"),
+              );
+          } catch (err) {
+            failList.push(cid + " — lỗi kết nối Facebook");
+          }
+          // Cập nhật tiến trình
+          const done = i + 1;
+          if (ovBar) ovBar.style.width = Math.round((done / ids.length) * 100) + "%";
+          if (ovCount) ovCount.textContent = `${done} / ${ids.length}`;
+        }
+
+        // ⭐ Ẩn overlay loading
+        if (overlay) overlay.classList.remove("show");
+
+        // ⭐ XÓA NGAY các chiến dịch vừa tắt khỏi giao diện
+        okList.forEach((cid) => bulkPausedCampaignIds.add(cid));
+        selectedCampaignIds.clear();
+
+        btn.innerHTML = oldHtml;
+        btn.disabled = true;
+        updateCampaignSelectionUI();
+        await renderCampaignStatusTable();
+
+        // Đồng bộ cache background để các bảng khác cập nhật
+        requestBackgroundScan(false);
+
+        if (failList.length === 0) {
+          alert("✅ Đã tắt thành công " + okList.length + " chiến dịch!");
+        } else {
+          alert(
+            "✅ Đã tắt " +
+              okList.length +
+              " chiến dịch.\n\n❌ Thất bại " +
+              failList.length +
+              ":\n" +
+              failList.join("\n"),
+          );
         }
       });
 
@@ -2796,10 +3210,30 @@ document.addEventListener("DOMContentLoaded", async () => {
     /* -----------------------------------------------------------------
      * Nút quét tay
      * ----------------------------------------------------------------- */
-    document.getElementById("scanBtn")?.addEventListener("click", () => {
+    document.getElementById("scanBtn")?.addEventListener("click", async () => {
       console.log("Sếp đang quét tay...");
       nextAutoScanAt = Date.now() + AUTO_SCAN_INTERVAL_MS;
-      executeScan("ACTIVE");
+      const btn = document.getElementById("scanBtn");
+      const oldHtml = btn?.innerHTML;
+      // ⭐ Hiện overlay loading toàn trang
+      window.showGlobalLoading?.(
+        "⏳ ĐANG QUÉT CHIẾN DỊCH ĐANG CHẠY...",
+        "Đang lấy dữ liệu nhóm quảng cáo từ Facebook — vui lòng không đóng trang.",
+      );
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = "⏳ ĐANG QUÉT...";
+      }
+      try {
+        await executeScan("ACTIVE");
+      } finally {
+        // ⭐ Ẩn overlay loading
+        window.hideGlobalLoading?.();
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = oldHtml;
+        }
+      }
     });
 
     document
@@ -2896,6 +3330,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     useCpl: false,
     useCpc: false,
     useCpcCombo: false,
+    useCpm: false,
     adsetIds: [],
   };
 
@@ -2991,6 +3426,13 @@ document.addEventListener("DOMContentLoaded", async () => {
               const apCpcInputHtml = apComboOn
                 ? `<input type="number" class="local-cpc" title="Ngưỡng CPC (chế độ Kết hợp CPC)" placeholder="CPC" style="width:60px; border: 1px solid #e0a458; border-radius: 4px;" value="${local.maxCpc || apGlobalMaxCpc}">`
                 : "";
+              // Ô CPM (chế độ "Kết hợp CPM") — chỉ hiện khi bật chế độ combo CPM
+              const apCpmOn =
+                document.getElementById("apUseCpm")?.checked === true ||
+                window.autoPauseConfig?.useCpm === true;
+              const apCpmInputHtml = apCpmOn
+                ? `<input type="number" class="local-cpm" title="Ngưỡng CPM (chế độ Kết hợp CPM)" placeholder="CPM" style="width:60px; border: 1px solid #b39ddb; border-radius: 4px;" value="${local.maxCpm || apGlobalMaxCpm}">`
+                : "";
               tbody.innerHTML += `
         <tr>
             <td style="text-align:center;"><input type="checkbox" class="ap-checkbox" value="${adset.id}" style="width:16px; height:16px; cursor:pointer;"></td>
@@ -3007,7 +3449,7 @@ document.addEventListener("DOMContentLoaded", async () => {
                     <input type="number" class="local-spend" title="Ngưỡng tiêu" placeholder="Tiền" style="width:60px; border: 1px solid #ddd; border-radius: 4px;" value="${local.maxSpend || apGlobalMaxSpend}">
                     <input type="number" class="local-price" title="Giá mỗi kết quả (CPR/CPL/CPC)" placeholder="Giá" style="width:90px; border: 1px solid #ddd; border-radius: 4px;" value="${local.maxPrice || local.maxCpr || apGlobalMaxPrice}">
                     ${apCpcInputHtml}
-                    <input type="number" class="local-cpm" title="Ngưỡng CPM" placeholder="CPM" style="width:60px; border: 1px solid #ddd; border-radius: 4px;" value="${local.maxCpm || apGlobalMaxCpm}">
+                    ${apCpmInputHtml}
                     <button class="btn-save-local" data-id="${adset.id}" style="padding: 4px 8px; font-size: 11px; cursor: pointer; background: #1877f2; color: #fff; border: none; border-radius: 4px;">Lưu</button>
                      <button
     class="btn-reset-local"
@@ -3117,7 +3559,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   // 🔀 Tự động lưu & khôi phục chế độ "KẾT HỢP CPC"
-  // (CPC là điều kiện RIÊNG với ngưỡng maxCpc → cần đủ 4 điều kiện mới tắt camp)
+  // (CPC là điều kiện RIÊNG với ngưỡng maxCpc → thêm vào điều kiện tắt camp)
   const apUseCpcComboEl = document.getElementById("apUseCpcCombo");
   if (apUseCpcComboEl) {
     const savedUseCpcCombo = localStorage.getItem("fb_ap_use_cpc_combo");
@@ -3145,6 +3587,42 @@ document.addEventListener("DOMContentLoaded", async () => {
     const apCpcColInit = document.getElementById("apMaxCpcCol");
     if (apCpcColInit)
       apCpcColInit.style.display = apUseCpcComboEl.checked ? "" : "none";
+  }
+
+  // 📊 Tự động lưu & khôi phục chế độ "KẾT HỢP CPM"
+  // (CPM là điều kiện RIÊNG với ngưỡng maxCpm → chỉ áp dụng khi bật)
+  const apUseCpmEl = document.getElementById("apUseCpm");
+  if (apUseCpmEl) {
+    const savedUseCpm = localStorage.getItem("fb_ap_use_cpm");
+    if (savedUseCpm !== null) {
+      apUseCpmEl.checked = savedUseCpm === "true";
+      window.autoPauseConfig.useCpm = apUseCpmEl.checked;
+    }
+    apUseCpmEl.addEventListener("change", () => {
+      localStorage.setItem("fb_ap_use_cpm", apUseCpmEl.checked);
+      window.autoPauseConfig.useCpm = apUseCpmEl.checked;
+      // Đồng bộ cờ sang bảng "Tắt Camp Tự Động"
+      const ccCpm = document.getElementById("ccUseCpm");
+      if (ccCpm && ccCpm.checked !== apUseCpmEl.checked) {
+        ccCpm.checked = apUseCpmEl.checked;
+        ccCpm.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      // Ẩn/hiện ô ngưỡng CPM toàn cục
+      const apCpmCol = document.getElementById("apMaxCpmCol");
+      if (apCpmCol) apCpmCol.style.display = apUseCpmEl.checked ? "" : "none";
+      const ccCpmCol = document.getElementById("ccMaxCpmCol");
+      if (ccCpmCol) ccCpmCol.style.display = apUseCpmEl.checked ? "" : "none";
+      console.log(
+        `📊 [Auto-Pause] Chế độ Kết hợp CPM: ${apUseCpmEl.checked ? "BẬT" : "TẮT"}`,
+      );
+    });
+    // Áp dụng trạng thái hiển thị ban đầu
+    const apCpmColInit = document.getElementById("apMaxCpmCol");
+    if (apCpmColInit)
+      apCpmColInit.style.display = apUseCpmEl.checked ? "" : "none";
+    const ccCpmColInit = document.getElementById("ccMaxCpmCol");
+    if (ccCpmColInit)
+      ccCpmColInit.style.display = apUseCpmEl.checked ? "" : "none";
   }
 
   ["apMaxSpend", "apMaxPrice", "apMaxCpm", "apMaxCpc"].forEach((inpId) => {
@@ -3264,6 +3742,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       document.getElementById("apUseCpc")?.checked || false;
     window.autoPauseConfig.useCpcCombo =
       document.getElementById("apUseCpcCombo")?.checked || false;
+    window.autoPauseConfig.useCpm =
+      document.getElementById("apUseCpm")?.checked || false;
     window.autoPauseConfig.maxCpc = getNum("apMaxCpc", 800);
     window.autoPauseConfig.adsetIds = Array.from(checkedBoxes).map(
       (cb) => cb.value,
@@ -3283,14 +3763,36 @@ document.addEventListener("DOMContentLoaded", async () => {
       useCpl: window.autoPauseConfig.useCpl,
       useCpc: window.autoPauseConfig.useCpc,
       useCpcCombo: window.autoPauseConfig.useCpcCombo,
+      useCpm: window.autoPauseConfig.useCpm,
     });
 
     document.getElementById("btn-start-ap").style.display = "none";
     document.getElementById("btn-stop-ap").style.display = "block";
     // Ưu tiên Kết hợp CPC > CPC > CPL > CPR để hiển thị chế độ giá chính
+    const priceLimitText = `${window.autoPauseConfig.maxPrice.toLocaleString()}đ (CPR/CPL/CPC)`;
+    // Điều kiện tắt camp — dựng động theo số chế độ đang bật:
+    //   mặc định 2 điều kiện (tiêu + giá), +CPM nếu bật "Kết hợp CPM",
+    //   +CPC nếu bật "Kết hợp CPC".
+    const condParts = [
+      `Tiêu > ${window.autoPauseConfig.maxSpend.toLocaleString()}đ`,
+      `Giá > ${priceLimitText}`,
+    ];
+    if (window.autoPauseConfig.useCpm) {
+      condParts.push(
+        `CPM > ${window.autoPauseConfig.maxCpm.toLocaleString()}đ`,
+      );
+    }
+    if (window.autoPauseConfig.useCpcCombo) {
+      condParts.push(
+        `CPC > ${window.autoPauseConfig.maxCpc.toLocaleString()}đ`,
+      );
+    }
+    const comboConditionText = `\n${condParts.join(" VÀ ")}`;
+    const condCount = condParts.length;
+
     let modeText;
     if (window.autoPauseConfig.useCpcCombo) {
-      modeText = "KẾT HỢP CPC (CPL + CPC — cần đủ 4 điều kiện)";
+      modeText = `KẾT HỢP CPC (CPL + CPC — ${condCount} điều kiện)`;
     } else if (window.autoPauseConfig.useCpc) {
       modeText = "CPC (Chi phí / Click Link)";
     } else if (window.autoPauseConfig.useCpl) {
@@ -3298,10 +3800,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     } else {
       modeText = "CPR (Chi phí / Kết quả QC)";
     }
-    const priceLimitText = `${window.autoPauseConfig.maxPrice.toLocaleString()}đ (CPR/CPL/CPC)`;
-    const comboConditionText = window.autoPauseConfig.useCpcCombo
-      ? `\nTiêu > ${window.autoPauseConfig.maxSpend.toLocaleString()}đ VÀ Giá > ${priceLimitText} VÀ CPC > ${window.autoPauseConfig.maxCpc.toLocaleString()}đ VÀ CPM > ${window.autoPauseConfig.maxCpm.toLocaleString()}đ`
-      : `\nTiêu > ${window.autoPauseConfig.maxSpend.toLocaleString()}đ VÀ Giá > ${priceLimitText} VÀ CPM > ${window.autoPauseConfig.maxCpm.toLocaleString()}đ`;
     alert(
       `✅ Đã lưu cấu hình!\nHệ thống đang giám sát ${window.autoPauseConfig.adsetIds.length} nhóm.\nChế độ giá: ${modeText}\nSẽ tự động tắt khi:${comboConditionText}`,
     );
@@ -3373,13 +3871,30 @@ document.addEventListener("DOMContentLoaded", async () => {
         return alert("⚠️ Vui lòng Lấy Token ở Trang Bảng Chỉ Số trước!");
       const tbody = document.getElementById("smitAccountsBody");
       tbody.innerHTML =
-        '<tr><td colspan="6" style="text-align:center; color:#d97706; font-weight:bold;">⏳ Đang kéo danh sách...</td></tr>';
+        '<tr><td colspan="9" style="text-align:center; color:#d97706; font-weight:bold;">⏳ Đang kéo danh sách...</td></tr>';
 
       try {
-        const res = await fetch(
-          `https://graph.facebook.com/v20.0/me/adaccounts?fields=account_id,name,account_status,permitted_roles,owner_business,currency&limit=500&access_token=${token}`,
+        const baseFields =
+          "account_id,name,account_status,permitted_roles,owner_business,currency";
+        const extraFields =
+          ",spend_cap,payment_threshold,billing_threshold,balance,current_unbilled_spend,funding_source_details";
+        let res = await fetch(
+          `https://graph.facebook.com/v20.0/me/adaccounts?fields=${baseFields}${extraFields}&limit=500&access_token=${token}`,
         );
-        const data = await res.json();
+        let data = await res.json();
+
+        // ⚠️ Một số field (vd: payment_threshold) có thể không hợp lệ với
+        // account/token → API trả error → thử lại với bộ field tối giản.
+        if (data.error) {
+          console.warn(
+            "[Dashboard] Lỗi khi lấy field mở rộng, thử lại với field tối giản:",
+            data.error.message,
+          );
+          res = await fetch(
+            `https://graph.facebook.com/v20.0/me/adaccounts?fields=${baseFields}&limit=500&access_token=${token}`,
+          );
+          data = await res.json();
+        }
 
         if (data.data && data.data.length > 0) {
           tbody.innerHTML = "";
@@ -3402,9 +3917,69 @@ document.addEventListener("DOMContentLoaded", async () => {
               : "Bị ẩn";
             const type = acc.owner_business ? "Doanh nghiệp" : "Cá nhân";
 
+            // ── HÌNH THỨC: Trả trước / Trả sau (suy ra từ API) ──
+            //  - Trả sau: có hạn mức thanh toán (billing_threshold/payment_threshold)
+            //    hoặc nợ tiền (current_unbilled_spend > 0) hoặc gắn thẻ tín dụng.
+            //  - Trả trước: có spend_cap (hạn mức chi tiêu) + không nợ.
+            const payThresholdRaw =
+              acc.payment_threshold ?? acc.billing_threshold ?? null;
+            const spendCapRaw = acc.spend_cap ?? null;
+            const unbilled =
+              acc.current_unbilled_spend?.amount != null
+                ? parseFloat(acc.current_unbilled_spend.amount)
+                : null;
+            const balanceRaw =
+              acc.balance != null ? parseFloat(acc.balance) : null;
+            const hasDebt =
+              (unbilled != null && unbilled > 0) ||
+              (balanceRaw != null && balanceRaw < 0);
+            const hasCard = Array.isArray(acc.funding_source_details)
+              ? acc.funding_source_details.some((f) =>
+                  ["CREDIT_CARD", "DEBIT_CARD", "PAYPAL", "STRIPE"].includes(
+                    (f.type || "").toUpperCase(),
+                  ) ||
+                  /thẻ tín dụng|card/i.test(f.display_string || ""),
+                )
+              : false;
+
+            let payTypeHtml;
+            if (hasDebt || payThresholdRaw != null || hasCard) {
+              payTypeHtml =
+                '<span style="color:#d97706; font-weight:bold;">Trả sau</span>';
+            } else if (spendCapRaw != null) {
+              payTypeHtml =
+                '<span style="color:#137333; font-weight:bold;">Trả trước</span>';
+            } else {
+              payTypeHtml =
+                '<span style="color:#606770; font-weight:bold;">Không rõ</span>';
+            }
+
+            // ── NGƯỠNG TIÊU (spend_cap) ──
+            let spendCapHtml;
+            if (spendCapRaw == null) {
+              spendCapHtml =
+                '<span style="color:#606770;">—</span>';
+            } else if (parseFloat(spendCapRaw) === -1) {
+              spendCapHtml =
+                '<span style="color:#606770; font-weight:bold;">Không giới hạn</span>';
+            } else {
+              spendCapHtml = `<span style="color:#1877f2; font-weight:bold; font-family:monospace;">${formatMoney(spendCapRaw, true)}đ</span>`;
+            }
+
+            // ── NGƯỠNG PAY (payment_threshold / billing_threshold) ──
+            let payThrHtml;
+            if (payThresholdRaw == null) {
+              payThrHtml = '<span style="color:#606770;">—</span>';
+            } else if (parseFloat(payThresholdRaw) === -1) {
+              payThrHtml =
+                '<span style="color:#606770; font-weight:bold;">Không giới hạn</span>';
+            } else {
+              payThrHtml = `<span style="color:#137333; font-weight:bold; font-family:monospace;">${formatMoney(payThresholdRaw, true)}đ</span>`;
+            }
+
             tbody.innerHTML += `<tr>
                         <td><div style="font-weight:bold; font-size:13px; color:#1877f2;" id="smit-name-${id}">${name}</div><div style="font-size:11px; color:#606770; font-family:monospace;">${id}</div></td>
-                        <td>${statusHtml}</td><td style="font-family: monospace; color:#4b4f56;">${role}</td><td style="color:#1c1e21;">${type}</td><td style="font-family:monospace; color:#1c1e21;">${acc.currency || "N/A"}</td>
+                        <td>${statusHtml}</td><td style="font-family: monospace; color:#4b4f56;">${role}</td><td style="color:#1c1e21;">${type}</td><td style="text-align:center;">${payTypeHtml}</td><td style="text-align:right;">${spendCapHtml}</td><td style="text-align:right;">${payThrHtml}</td><td style="font-family:monospace; color:#1c1e21;">${acc.currency || "N/A"}</td>
                         <td>
                             <button class="btn btn-blue btn-view-camp" data-id="${id}" data-name="${name}" style="padding: 6px 12px; font-size:11px; border-radius: 4px; margin-right: 5px;">👁️ XEM C.DỊCH</button>
                             <button class="btn btn-orange btn-rename-acc" data-id="${id}" data-name="${name}" style="padding: 6px 12px; font-size:11px; border-radius: 4px;">✏️ ĐỔI TÊN</button>
@@ -3413,11 +3988,11 @@ document.addEventListener("DOMContentLoaded", async () => {
           });
         } else {
           tbody.innerHTML =
-            '<tr><td colspan="6" style="text-align:center; color:#c92a2a; font-weight:bold;">❌ Không tìm thấy TKQC nào.</td></tr>';
+            '<tr><td colspan="9" style="text-align:center; color:#c92a2a; font-weight:bold;">❌ Không tìm thấy TKQC nào.</td></tr>';
         }
       } catch (e) {
         tbody.innerHTML =
-          '<tr><td colspan="6" style="text-align:center; color:#c92a2a; font-weight:bold;">❌ Lỗi mạng!</td></tr>';
+          '<tr><td colspan="9" style="text-align:center; color:#c92a2a; font-weight:bold;">❌ Lỗi mạng!</td></tr>';
       }
     });
 
@@ -3889,11 +4464,20 @@ document.addEventListener("DOMContentLoaded", async () => {
     const saveBtn = document.getElementById("ccTeleSaveBtn");
     const testBtn = document.getElementById("ccTeleTestBtn");
     const resetBtn = document.getElementById("ccTeleResetBtn");
+    const botToggleBtn = document.getElementById("ccTeleBotToggle");
 
     // Không có card trong DOM → bỏ qua (ví dụ trang khác)
     if (!botInput || !chatInput) return;
 
     const CFG = window.TelegramConfig;
+
+    // ---- Nút mắt: ẩn / hiện Bot Token ----
+    botToggleBtn?.addEventListener("click", () => {
+      const isHidden = botInput.type === "password";
+      botInput.type = isHidden ? "text" : "password";
+      botToggleBtn.textContent = isHidden ? "🙈" : "👁️";
+      botToggleBtn.title = isHidden ? "Ẩn Bot Token" : "Hiện Bot Token";
+    });
 
     /** Hiện thông báo trong card */
     function showMsg(text, type) {
@@ -4050,6 +4634,22 @@ document.addEventListener("DOMContentLoaded", async () => {
       } catch (e) {
         console.error("[TelegramConfig] Lỗi reset:", e);
         showMsg(`❌ Lỗi: ${e?.message || e}`, "err");
+      }
+    });
+
+    // ---- Nút hiện/ẩn ô nhập BOT TOKEN ----
+    //    Mặc định ẨN hoàn toàn khỏi màn hình (bảo mật), bấm nút mới hiện ra.
+    const showBotBtn = document.getElementById("ccTeleShowBotBtn");
+    const botCol = document.getElementById("ccTeleBotCol");
+    const teleRow = document.getElementById("ccTeleRow");
+    showBotBtn?.addEventListener("click", () => {
+      if (!botCol) return;
+      const willShow = botCol.style.display === "none" || !botCol.style.display;
+      botCol.style.display = willShow ? "" : "none";
+      showBotBtn.innerHTML = willShow ? "🔒 ẨN BOT TOKEN" : "🔑 HIỆN BOT TOKEN";
+      // Khi ẩn → CHAT ID chiếm full width; khi hiện → chia 2 cột
+      if (teleRow) {
+        teleRow.style.gridTemplateColumns = willShow ? "1fr 1fr" : "1fr";
       }
     });
 

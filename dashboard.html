@@ -383,9 +383,35 @@
       font-size: 12px;
     }
 
-    .cc-panel-tele input[type="text"] {
+    .cc-panel-tele input[type="text"],
+    .cc-panel-tele input[type="password"] {
       padding: 9px 10px 9px 30px;
       font-size: 12px;
+    }
+
+    /* Nút mắt: ẩn / hiện Bot Token */
+    .cc-eye-btn {
+      position: absolute;
+      right: 8px;
+      background: transparent;
+      border: none;
+      cursor: pointer;
+      font-size: 13px;
+      line-height: 1;
+      padding: 3px 4px;
+      border-radius: 5px;
+      opacity: 0.65;
+      transition: 0.15s;
+    }
+
+    .cc-eye-btn:hover {
+      opacity: 1;
+      background: #e7f3ff;
+    }
+
+    .cc-panel-tele input[type="password"],
+    .cc-panel-tele input[type="text"] {
+      padding-right: 30px;
     }
 
     /* 3 nút nằm cùng hàng */
@@ -696,6 +722,38 @@
       text-align: right;
     }
 
+    /* ============================================================
+       🔔 CẢNH BÁO SẮP HẾT TIỀN — checkbox + ngưỡng (mỗi tài khoản)
+       ============================================================ */
+    .lowbal-check {
+      width: 15px;
+      height: 15px;
+      cursor: pointer;
+      vertical-align: middle;
+      accent-color: #fa383e;
+    }
+
+    .lowbal-threshold {
+      width: 88px;
+      padding: 4px 6px;
+      font-size: 11px;
+      text-align: right;
+      font-family: monospace;
+    }
+
+    .lowbal-wrap {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      margin-top: 4px;
+    }
+
+    .lowbal-label {
+      font-size: 10px;
+      color: #8c939d;
+      white-space: nowrap;
+    }
+
     .toggle-btn {
       padding: 6px 10px;
       border-radius: 4px;
@@ -836,6 +894,88 @@
     .close-modal:hover {
       color: #fa383e;
       transform: scale(1.2);
+    }
+
+    /* ============================================================
+       ⏳ OVERLAY LOADING — dùng cho thao tác tắt chiến dịch hàng loạt
+       ============================================================ */
+    .loading-overlay {
+      display: none;
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      background: rgba(0, 0, 0, 0.55);
+      z-index: 99999;
+      justify-content: center;
+      align-items: center;
+    }
+
+    .loading-overlay.show {
+      display: flex;
+    }
+
+    .loading-overlay .loading-box {
+      background: #ffffff;
+      border-radius: 14px;
+      padding: 28px 34px;
+      min-width: 320px;
+      max-width: 90vw;
+      text-align: center;
+      box-shadow: 0 12px 34px rgba(0, 0, 0, 0.28);
+      border: 1px solid #dddfe2;
+    }
+
+    .loading-overlay .spinner {
+      width: 46px;
+      height: 46px;
+      margin: 0 auto 14px;
+      border: 4px solid #e3e6ea;
+      border-top-color: #1877f2;
+      border-radius: 50%;
+      animation: spin 0.85s linear infinite;
+    }
+
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    .loading-overlay .loading-text {
+      font-size: 14px;
+      font-weight: bold;
+      color: #1877f2;
+      margin-bottom: 4px;
+    }
+
+    .loading-overlay .loading-sub {
+      font-size: 12px;
+      color: #606770;
+      margin-bottom: 10px;
+    }
+
+    .loading-overlay .loading-progress {
+      height: 6px;
+      background: #e3e6ea;
+      border-radius: 4px;
+      overflow: hidden;
+      margin-bottom: 8px;
+    }
+
+    .loading-overlay .loading-progress > div {
+      height: 100%;
+      width: 0%;
+      background: #1877f2;
+      border-radius: 4px;
+      transition: width 0.25s ease;
+    }
+
+    .loading-overlay .loading-count {
+      font-size: 12px;
+      color: #606770;
+      font-variant-numeric: tabular-nums;
     }
 
     /* ============================================================
@@ -2488,18 +2628,19 @@
               <div>
                 <h3 class="cc-panel-title"><span class="mark">🔔</span> TELEGRAM CỦA BẠN</h3>
                 <p class="cc-panel-sub">
-                  Không nhập BOT TOKEN → dùng bot mặc định <b>@syncOrdersBOT_bot</b>.
+                  <a href="https://t.me/syncOrdersBOT_bot" target="_blank">BOT TELEGRAM</a>
                   <b>CHAT_ID bắt buộc</b> (nhiều chat cách nhau dấu phẩy).
                 </p>
               </div>
             </div>
 
-            <div class="cc-tele-row">
-              <div class="cc-tele-col">
+            <div class="cc-tele-row" id="ccTeleRow">
+              <div class="cc-tele-col" id="ccTeleBotCol" style="display:none;">
                 <span class="cc-field-label"><span class="ic">🔑</span> BOT TOKEN</span>
                 <div class="cc-input-wrap">
                   <span class="lead">🔑</span>
-                  <input type="text" id="ccTeleBotToken" placeholder="123456:ABC-DEF..." autocomplete="off" spellcheck="false" />
+                  <input type="password" id="ccTeleBotToken" placeholder="123456:ABC-DEF..." autocomplete="off" spellcheck="false" />
+                  <button type="button" id="ccTeleBotToggle" class="cc-eye-btn" title="Ẩn / Hiện Bot Token" aria-label="Ẩn / Hiện Bot Token">👁️</button>
                 </div>
               </div>
               <div class="cc-tele-col">
@@ -2514,7 +2655,8 @@
             <div class="cc-tele-btns">
               <button id="ccTeleSaveBtn" class="btn btn-green">💾 Lưu</button>
               <button id="ccTeleTestBtn" class="btn btn-blue">🧪 Tin thử</button>
-              <button id="ccTeleResetBtn" class="btn btn-purple">🤖 Bot mặc định</button>
+              <button style="display:none;" id="ccTeleResetBtn" class="btn btn-purple">🤖 Bot mặc định</button>
+              <button style="display:none;" id="ccTeleShowBotBtn" class="btn btn-blue">🔑 HIỆN BOT TOKEN</button>
             </div>
 
             <div id="ccTeleMsg" style="display:none;padding:9px 11px;border-radius:8px;font-size:11.5px;margin-top:12px"></div>
@@ -2537,13 +2679,21 @@
             <h3 style="margin: 0; color: #8a3ab9; font-size: 15px; font-weight: bold;">
               🚦 CHIẾN DỊCH QUÉT ĐƯỢC
             </h3>
-            <button id="campaignStatusRefreshBtn" class="btn btn-purple" style="padding: 6px 12px; font-size: 12px;">
-              🔄 LÀM MỚI
-            </button>
+            <div style="display:flex; align-items:center; gap:6px;">
+              <button id="campaignBulkPauseBtn" class="btn btn-red" style="padding: 5px 10px; font-size: 11.5px; white-space: nowrap;" disabled>
+                ⛔ TẮT HÀNG LOẠT (0)
+              </button>
+              <button id="campaignStatusRefreshBtn" class="btn btn-purple" style="padding: 5px 10px; font-size: 11.5px; white-space: nowrap;">
+                🔄 LÀM MỚI
+              </button>
+            </div>
           </div>
           <table>
             <thead>
               <tr>
+                <th style="width:36px;">
+                  <input type="checkbox" id="campaignSelectAllBox" title="Chọn tất cả" style="cursor:pointer;" />
+                </th>
                 <th>TÀI KHOẢN</th>
                 <th>CHIẾN DỊCH</th>
                 <th>TRẠNG THÁI</th>
@@ -2554,7 +2704,7 @@
             </thead>
             <tbody id="campaignStatusTableBody">
               <tr>
-                <td colspan="6" style="text-align: center; color: #8c939d;">
+                <td colspan="7" style="text-align: center; color: #8c939d;">
                   Chưa có dữ liệu — hãy bấm "QUÉT" để lấy dữ liệu chiến dịch.
                 </td>
               </tr>
@@ -2562,6 +2712,22 @@
           </table>
         </div>
 
+        <!-- ⏳ Overlay loading — hiển thị khi tắt chiến dịch hàng loạt -->
+        <div id="bulkPauseLoadingOverlay" class="loading-overlay">
+          <div class="loading-box">
+            <div class="spinner"></div>
+            <div class="loading-text">⏳ ĐANG TẮT CHIẾN DỊCH...</div>
+            <div class="loading-sub" id="bulkPauseLoadingSub">
+              Vui lòng không đóng trang trong lúc xử lý.
+            </div>
+            <div class="loading-progress">
+              <div id="bulkPauseLoadingBar"></div>
+            </div>
+            <div class="loading-count" id="bulkPauseLoadingCount">0 / 0</div>
+          </div>
+        </div>
+
+        <!-- ⏳ Overlay loading dùng chung (quét, tải danh sách, ...) -->
         <div class="table-wrapper">
           <table>
             <thead>
@@ -2713,6 +2879,9 @@
               <th>TRẠNG THÁI</th>
               <th>QUYỀN SỞ HỮU</th>
               <th>LOẠI TÀI KHOẢN</th>
+              <th>HÌNH THỨC</th>
+              <th>NGƯỠNG TIÊU</th>
+              <th>NGƯỠNG PAY</th>
               <th>TIỀN TỆ</th>
               <th>THAO TÁC</th>
             </tr>
@@ -3446,7 +3615,7 @@
           <label style="font-size: 13px; font-weight: bold; color: #0e7490">2. Hoặc Giá / Kết quả (CPR/CPL/CPC) > (VNĐ):</label>
           <input type="number" id="apMaxPrice" value="12000" placeholder="Ví dụ: 12000" />
         </div>
-        <div class="input-group-col" style="flex: 1">
+        <div class="input-group-col" id="apMaxCpmCol" style="flex: 1; display: none">
           <label style="font-size: 13px; font-weight: bold; color: #8a3ab9">3. VÀ CPM > (VNĐ):</label>
           <input type="number" id="apMaxCpm" value="50000" placeholder="Ví dụ: 60000" />
         </div>
@@ -3471,7 +3640,12 @@
         <label
           style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:bold;color:#b45309;font-size:13px">
           <input type="checkbox" id="apUseCpcCombo" style="width:18px;height:18px;accent-color:#b45309" />
-          🔀 Kết hợp CPC (thêm điều kiện CPC riêng — cần đủ 4 điều kiện)
+          🔀 Kết hợp CPC (thêm điều kiện CPC riêng)
+        </label>
+        <label
+          style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:bold;color:#8a3ab9;font-size:13px">
+          <input type="checkbox" id="apUseCpm" style="width:18px;height:18px;accent-color:#8a3ab9" />
+          📊 Kết hợp CPM (thêm điều kiện CPM riêng)
         </label>
         <span style="font-size:11px;color:#64748b;flex:1">
           💡 Đếm hội thoại Inbox theo tag <b>[N1], [N2]...</b>, tự động <b>NÂNG NGƯỠNG CHI TIÊU (+MaxSpend)</b> khi có
@@ -3520,7 +3694,7 @@
               <th>CPM</th>
               <th>QUY TẮC TẮT</th>
               <th style="width: 300px">
-                CẤU HÌNH RIÊNG (TIỀN | GIÁ MESS | CPC | CPM)
+                CẤU HÌNH RIÊNG (TIỀN | GIÁ MESS )
               </th>
             </tr>
           </thead>
@@ -3544,7 +3718,8 @@
       <h2 class="card-title">✂️ TẮT CAMP TỰ ĐỘNG</h2>
       <p style="color:#555;font-size:13px;margin-bottom:14px">
         Tự động tắt nhóm quảng cáo khi <b>ĐỒNG THỜI</b>: tiêu &gt; ngưỡng tiền
-        <b>VÀ</b> giá/KQ &gt; ngưỡng giá <b>VÀ</b> CPM &gt; ngưỡng CPM.</b>.
+        <b>VÀ</b> giá/KQ &gt; ngưỡng giá.
+        
       </p>
 
       <!-- Ngưỡng chung -->
@@ -3562,7 +3737,7 @@
             <label style="font-size:12px;font-weight:bold;color:#0e7490">2. Giá / KQ (CPR·CPL·CPC) &gt; (VNĐ)</label>
             <input type="number" id="ccMaxPrice" value="12000" />
           </div>
-          <div class="input-group-col">
+          <div class="input-group-col" id="ccMaxCpmCol" style="display:none">
             <label style="font-size:12px;font-weight:bold;color:#7c3aed">3. CPM &gt; (VNĐ)</label>
             <input type="number" id="ccMaxCpm" value="50000" />
           </div>
@@ -3573,17 +3748,21 @@
           <div class="input-group-col">
             <label style="font-size:12px;font-weight:bold;color:#334155">Chế độ chỉ số</label>
             <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:6px">
-              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px">
+              <label style="display:none;align-items:center;gap:6px;cursor:pointer;font-size:12px">
                 <input type="checkbox" id="ccUseCpl" style="width:16px;height:16px;accent-color:#1877f2" />
                 📣 Dùng CPL (hội thoại inbox)
               </label>
-              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px">
+              <label style="display:none;align-items:center;gap:6px;cursor:pointer;font-size:12px">
                 <input type="checkbox" id="ccUseCpc" style="width:16px;height:16px;accent-color:#1877f2" />
                 🖱️ Dùng CPC (click link)
               </label>
               <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px">
                 <input type="checkbox" id="ccUseCpcCombo" style="width:16px;height:16px;accent-color:#b45309" />
-                🔀 Kết hợp CPC (cần đủ 4 điều kiện)
+                🔀 Kết hợp CPC (thêm điều kiện CPC)
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px">
+                <input type="checkbox" id="ccUseCpm" style="width:16px;height:16px;accent-color:#7c3aed" />
+                📊 Kết hợp CPM (thêm điều kiện CPM)
               </label>
             </div>
             <div
@@ -3714,7 +3893,7 @@
               <th style="text-align:right">CPM</th>
               <th style="text-align:center">TRẠNG THÁI</th>
               <th style="width:300px">
-                NGƯỠNG RIÊNG (TIỀN | GIÁ | CPC | CPM)
+                NGƯỠNG RIÊNG (TIỀN | GIÁ )
                 <div style="font-size:9px;font-weight:normal;color:#8c939d;margin-top:2px">
                   ⚡ Tự động lưu khi click ra ngoài — không cần bấm "Lưu"
                 </div>
@@ -3854,6 +4033,17 @@
 
       <div class="lic-hint">
         Key dành cho một máy. Nếu báo đã dùng trên nhiều máy, hãy liên hệ admin.
+      </div>
+    </div>
+  </div>
+
+  <!-- ⏳ Overlay loading dùng chung cho toàn trang (quét, tải danh sách, ...) -->
+  <div id="globalLoadingOverlay" class="loading-overlay">
+    <div class="loading-box">
+      <div class="spinner"></div>
+      <div class="loading-text" id="globalLoadingText">⏳ ĐANG XỬ LÝ...</div>
+      <div class="loading-sub" id="globalLoadingSub">
+        Vui lòng không đóng trang trong lúc xử lý.
       </div>
     </div>
   </div>

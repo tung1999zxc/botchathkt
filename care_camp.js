@@ -4,7 +4,8 @@
  * Gọi Meta Graph API trực tiếp bằng token của extension:
  *   - Tải danh sách nhóm quảng cáo ACTIVE + chỉ số hôm nay
  *   - Tự động tắt nhóm khi: tiêu > ngưỡng tiền VÀ giá/KQ > ngưỡng giá
- *     VÀ CPM > ngưỡng CPM
+ *     (mặc định 2 điều kiện; thêm CPM nếu bật "Kết hợp CPM",
+ *      thêm CPC nếu bật "Kết hợp CPC")
  *   - Bật lại nhóm đã trở lại trong ngưỡng
  *   - Lưu nhật ký + danh sách nhóm đã tắt tự động vào chrome.storage.local
  * ========================================================================= */
@@ -528,6 +529,10 @@
   const state = {
     rows: [],
     monitored: [], // [{ adsetId, accountId, accountName, name, campaignName, limits:{maxSpend,maxPrice,maxCpm,maxCpc} }]
+    // Lựa chọn tick tạm của user trên bảng (chưa bấm "Lưu & bắt đầu giám sát").
+    // ⚠️ Bắt buộc phải giữ ở RAM vì bảng được render lại (innerHTML) khi quét /
+    //    đổi ngưỡng → nếu chỉ dựa vào DOM thì tick sẽ bị mất.
+    selected: new Set(),
     autoPaused: [], // [{ adsetId, accountId, accountName, name, campaignName, spend, cpm, price, result, resultLabel, maxSpend, maxPrice, maxCpm, maxCpc, reason, pausedAt }]
     logs: [], // [{ createdAt, type, adsetName, campaignName, message }]
     running: false,
@@ -541,6 +546,7 @@
       useCpl: false,
       useCpc: false,
       useCpcCombo: false,
+      useCpm: false,
     },
     timer: null,
     nextScanAt: 0, // mốc thời gian lần quét tự động kế tiếp (timestamp ms)
@@ -669,6 +675,10 @@
       return;
     }
     state.monitored = Array.isArray(s.monitored) ? s.monitored : [];
+    // Tick trên bảng = các nhóm đang được giám sát (khôi phục lại sau reload)
+    state.selected = new Set(
+      state.monitored.map((m) => String(m.adsetId)),
+    );
     state.autoPaused = (Array.isArray(s.autoPaused) ? s.autoPaused : []).slice(
       0,
       MAX_AUTO_PAUSED,
@@ -685,6 +695,7 @@
         useCpl: false,
         useCpc: false,
         useCpcCombo: false,
+        useCpm: false,
       },
       s.settings || {},
     );
@@ -879,11 +890,13 @@
   /**
    * Kiểm tra nhóm có vượt ngưỡng không.
    *
-   * Chế độ thường (3 điều kiện — AND):
+   * Mặc định (không tích chế độ nào) — 2 điều kiện (AND):
+   *   tiền > maxSpend VÀ giá > maxPrice
+   *
+   * Bật "📊 Kết hợp CPM" → thêm điều kiện thứ 3:
    *   tiền > maxSpend VÀ giá > maxPrice VÀ CPM > maxCpm
    *
-   * Chế độ "Kết hợp CPC" (4 điều kiện — AND):
-   *   tiền > maxSpend VÀ giá > maxPrice VÀ CPC > maxCpc VÀ CPM > maxCpm
+   * Bật "🔀 Kết hợp CPC" → thêm điều kiện CPC (ngưỡng maxCpc):
    *   (0 click link → CPC = vô hạn → coi như vượt ngưỡng CPC)
    */
   function isBreached(row) {
@@ -891,7 +904,9 @@
     // Không có kết quả => giá = vô hạn => coi như vượt ngưỡng giá
     const priceBreached = row.resultCount === 0 || row.price > lim.maxPrice;
     const spendOk = row.spend > lim.maxSpend;
-    const cpmOk = row.cpm > lim.maxCpm;
+
+    // CPM chỉ là điều kiện khi bật chế độ "Kết hợp CPM"
+    const cpmOk = !state.settings.useCpm || row.cpm > lim.maxCpm;
 
     if (state.settings.useCpcCombo) {
       const cpcOk = row.cpcNum === 0 || row.cpcNum > lim.maxCpc;
@@ -1132,7 +1147,11 @@
 
   /** Tóm tắt ngưỡng hiển thị dưới huy hiệu trạng thái */
   function limitsSummaryHtml(lim) {
-    return `${money(lim.maxSpend)} | ${money(lim.maxPrice)}${state.settings.useCpcCombo ? ` | CPC ${money(lim.maxCpc)}` : ""} | ${money(lim.maxCpm)}`;
+    return (
+      `${money(lim.maxSpend)} | ${money(lim.maxPrice)}` +
+      (state.settings.useCpcCombo ? ` | CPC ${money(lim.maxCpc)}` : "") +
+      (state.settings.useCpm ? ` | CPM ${money(lim.maxCpm)}` : "")
+    );
   }
 
   async function renderRowsTable() {
@@ -1152,12 +1171,13 @@
     const rowHtml = rows.map((r) => {
         const lim = limitsFor(r.adsetId);
         const bad = isBreached(r);
-        const watched = state.monitored.some(
-          (m) => String(m.adsetId) === String(r.adsetId),
-        );
+        // Tick đang chọn (chưa lưu) cũng phải được giữ lại sau khi render lại.
+        // state.selected là nguồn sự thật duy nhất cho ô tick (đã giám sát thì
+        // đã nằm trong state.selected rồi).
+        const picked = state.selected.has(String(r.adsetId));
         return `<tr data-adset="${esc(r.adsetId)}">
         <td style="text-align:center">
-          <input type="checkbox" class="cc-check" value="${esc(r.adsetId)}" ${watched ? "checked" : ""} />
+          <input type="checkbox" class="cc-check" value="${esc(r.adsetId)}" ${picked ? "checked" : ""} />
         </td>
         <td style="font-size:11px;color:#65676b">${esc(r.accountName)}</td>
         <td style="color:#1877f2;font-size:12px;font-weight:bold">${esc(r.campaignName || "-")}
@@ -1193,7 +1213,7 @@
             <input type="number" class="cc-lim-spend" placeholder="Tiền" style="width:62px" value="${lim.maxSpend}" />
             <input type="number" class="cc-lim-price" placeholder="Giá" style="width:70px" value="${lim.maxPrice}" />
             ${state.settings.useCpcCombo ? `<input type="number" class="cc-lim-cpc" placeholder="CPC" title="Ngưỡng CPC (chế độ Kết hợp CPC)" style="width:58px;border:1px solid #e0a458;border-radius:4px" value="${lim.maxCpc}" />` : ""}
-            <input type="number" class="cc-lim-cpm" placeholder="CPM" style="width:62px" value="${lim.maxCpm}" />
+            ${state.settings.useCpm ? `<input type="number" class="cc-lim-cpm" placeholder="CPM" title="Ngưỡng CPM (chế độ Kết hợp CPM)" style="width:62px;border:1px solid #b39ddb;border-radius:4px" value="${lim.maxCpm}" />` : ""}
              <button class="cc-btn-save" data-id="${esc(r.adsetId)}" style="padding:4px 8px;font-size:11px;cursor:pointer;background:#1877f2;color:#fff;border:none;border-radius:4px">Giám sát</button>
             <button class="cc-btn-reset" data-id="${esc(r.adsetId)}" title="Reset về ngưỡng chung (QUY TẮC TỰ ĐỘNG TẮT NHÓM)" style="padding:4px 8px;font-size:11px;cursor:pointer;background:#fa383e;color:#fff;border:none;border-radius:4px">↺</button>
           </div>
@@ -1265,11 +1285,10 @@
               ? '<span style="background:#fdecea;color:#fa383e;padding:3px 8px;border-radius:10px;font-size:10px;font-weight:bold;border:1px solid #fa383e">⚠️ VƯỢT NGƯỠNG</span>'
               : '<span style="background:#e7f6ec;color:#1a7f37;padding:3px 8px;border-radius:10px;font-size:10px;font-weight:bold;border:1px solid #31a24c">✅ An toàn</span>'
           }
-          <div style="font-size:10px;color:#8c939d;margin-top:2px">${money(limMaxSpend)} | ${money(limMaxPrice)}${state.settings.useCpcCombo ? ` | CPC ${money(limMaxCpc)}` : ""} | ${money(limMaxCpm)}</div>
+          <div style="font-size:10px;color:#8c939d;margin-top:2px">${money(limMaxSpend)} | ${money(limMaxPrice)}${state.settings.useCpcCombo ? ` | CPC ${money(limMaxCpc)}` : ""}${state.settings.useCpm ? ` | CPM ${money(limMaxCpm)}` : ""}</div>
         </td>
         <td>
           <button class="cc-btn-remove" data-id="${esc(m.adsetId)}" style="padding:4px 8px;font-size:11px;cursor:pointer;background:#fa383e;color:#fff;border:none;border-radius:4px">Bỏ giám sát</button>
-          <button class="cc-btn-resume" data-id="${esc(m.adsetId)}" style="padding:4px 8px;font-size:11px;cursor:pointer;background:#31a24c;color:#fff;border:none;border-radius:4px;margin-top:3px">Bật lại</button>
         </td>
       </tr>`;
     });
@@ -1404,6 +1423,11 @@
     btn.disabled = true;
     btn.innerText = "⏳ Đang tải...";
     $("ccLoading").style.display = "block";
+    // ⭐ Hiện overlay loading toàn trang (dùng chung với dashboard.js)
+    window.showGlobalLoading?.(
+      "⏳ ĐANG TẢI DANH SÁCH NHÓM ĐANG CHẠY...",
+      "Đang lấy dữ liệu nhóm quảng cáo từ Facebook — vui lòng không đóng trang.",
+    );
     try {
       // ⚠️ (D) NGUỒN QUÉT DUY NHẤT = background.
       //    Nhờ background quét rồi đọc cache → không gọi API trùng lần nữa.
@@ -1460,10 +1484,29 @@
     } catch (e) {
       toast("❌ " + (e?.message || e), "err");
     } finally {
+      // ⭐ Ẩn overlay loading
+      window.hideGlobalLoading?.();
       btn.disabled = false;
       btn.innerText = "🔄 1. TẢI DANH SÁCH NHÓM ĐANG CHẠY";
       $("ccLoading").style.display = "none";
     }
+  }
+
+  /**
+   * Đồng bộ lựa chọn tick từ DOM vào state.selected.
+   *
+   * ⚠️ Bảng được render lại bằng innerHTML (theo lô) mỗi khi quét / đổi ngưỡng
+   *    → nếu chỉ dựa vào DOM thì tick của user sẽ bị mất. Vì vậy luôn giữ
+   *    1 bản sao trong RAM (state.selected) và dùng nó khi render.
+   */
+  function syncSelectedFromDom() {
+    const boxes = document.querySelectorAll("#ccTableBody .cc-check");
+    if (!boxes.length) return; // bảng chưa có dòng nào → giữ nguyên lựa chọn cũ
+    const next = new Set();
+    boxes.forEach((cb) => {
+      if (cb.checked) next.add(String(cb.value));
+    });
+    state.selected = next;
   }
 
   /**
@@ -1520,6 +1563,7 @@
     const list = buildMonitorList(checked);
 
     state.monitored = list;
+    state.selected = new Set(list.map((m) => String(m.adsetId)));
     state.running = true;
     await saveState(true);
     await renderAll();
@@ -1530,12 +1574,16 @@
   }
 
   async function doStartMonitoring() {
-    // ⚠️ Bảng được render theo LÔ (bất đồng bộ) → chờ render xong để mọi
-    //    dòng đều có trong DOM, tránh bỏ sót checkbox của dòng chưa chèn.
+    // ⚠️ THỨ TỰ RẤT QUAN TRỌNG:
+    //    1) Đọc tick hiện tại trong DOM TRƯỚC khi render lại (render sẽ xóa
+    //       innerHTML → mất tick nếu đọc sau).
+    //    2) Đồng bộ vào state.selected để lượt render giữ lại lựa chọn.
+    //    3) Chờ render xong (bảng render theo LÔ, bất đồng bộ) để mọi dòng
+    //       đều có trong DOM, tránh bỏ sót checkbox của dòng chưa chèn.
+    syncSelectedFromDom();
     await renderAll();
-    const checked = Array.from(
-      document.querySelectorAll("#ccTableBody .cc-check:checked"),
-    ).map((c) => c.value);
+    syncSelectedFromDom();
+    const checked = Array.from(state.selected);
     await startMonitoringWith(checked, "nhóm");
   }
 
@@ -1571,6 +1619,7 @@
     document
       .querySelectorAll("#ccTableBody .cc-check")
       .forEach((cb) => (cb.checked = ids.includes(String(cb.value))));
+    state.selected = new Set(ids);
     const all = $("ccSelectAll");
     if (all) all.checked = true;
 
@@ -1590,6 +1639,7 @@
       return toast("ℹ️ Đang không có nhóm nào được giám sát.", "info");
     const n = state.monitored.length;
     state.monitored = [];
+    state.selected = new Set();
     await saveState(true);
     renderAll();
     toast(`🛑 Đã bỏ giám sát ${n} nhóm.`, "ok");
@@ -1598,6 +1648,7 @@
   async function doStopMonitoring() {
     state.running = false;
     state.monitored = [];
+    state.selected = new Set();
     await saveState(true);
     stopTimer();
     renderAll();
@@ -1840,7 +1891,9 @@
             (state.settings.useCpcCombo
               ? ` · CPC ${money(row.cpcNum)} > ${money(limNow.maxCpc)}`
               : "") +
-            ` · CPM ${money(Math.floor(row.cpm))} > ${money(limNow.maxCpm)}`;
+            (state.settings.useCpm
+              ? ` · CPM ${money(Math.floor(row.cpm))} > ${money(limNow.maxCpm)}`
+              : "");
           state.autoPaused.unshift({
             adsetId: row.adsetId,
             accountId: row.accountId,
@@ -1877,8 +1930,12 @@
             `Tự động tắt — ${reason}`,
           );
           // 🔔 Báo về Telegram: đã tự động tắt nhóm
+          const condCount =
+            2 +
+            (state.settings.useCpcCombo ? 1 : 0) +
+            (state.settings.useCpm ? 1 : 0);
           const modeTag = state.settings.useCpcCombo
-            ? "KẾT HỢP CPC (4 điều kiện)"
+            ? `KẾT HỢP CPC (${condCount} điều kiện)`
             : state.settings.useCpc
               ? "CPC (Click Link)"
               : state.settings.useCpl
@@ -1896,7 +1953,9 @@
                 ? `\n- CPC: ${money(row.cpcNum)} đ (ngưỡng ${money(limNow.maxCpc)} đ)`
                 : "") +
               `\n- Giá/KQ: ${money(row.price)} đ (ngưỡng ${money(limNow.maxPrice)} đ)\n` +
-              `- CPM: ${money(Math.floor(row.cpm))} đ (ngưỡng ${money(limNow.maxCpm)} đ)\n` +
+              (state.settings.useCpm
+                ? `- CPM: ${money(Math.floor(row.cpm))} đ (ngưỡng ${money(limNow.maxCpm)} đ)\n`
+                : "") +
               `- Lý do: <b>${tgEsc(reason)}</b>`,
           );
         } else {
@@ -2188,7 +2247,13 @@
     };
     const maxSpend = readLim(".cc-lim-spend", state.settings.maxSpend);
     const maxPrice = readLim(".cc-lim-price", state.settings.maxPrice);
-    const maxCpm = readLim(".cc-lim-cpm", state.settings.maxCpm);
+    // Ô CPM (chế độ "Kết hợp CPM") — có thể không tồn tại nếu đang ẩn.
+    // Không có ô → giữ ngưỡng CPM đã lưu cho nhóm, nếu chưa có thì lấy
+    // ngưỡng chung (tránh ghi 0 → sau này bật combo sẽ luôn coi là vượt).
+    const cpmInput = tr.querySelector(".cc-lim-cpm");
+    const maxCpm = cpmInput
+      ? readLim(".cc-lim-cpm", state.settings.maxCpm)
+      : readConfigs()[String(adsetId)]?.maxCpm ?? state.settings.maxCpm;
     // Ô CPC (chế độ "Kết hợp CPC") — có thể không tồn tại nếu đang ẩn.
     // Không có ô → giữ ngưỡng CPC đã lưu, chưa có thì lấy ngưỡng chung
     // (tránh ghi 0 → sau này bật combo sẽ luôn coi là vượt ngưỡng).
@@ -2406,6 +2471,7 @@
     if (!ok) return;
     state.monitored = [];
     state.running = false;
+    state.selected = new Set();
     stopTimer();
     pushLog("info", "-", "", `Đã xoá toàn bộ ${n} nhóm đang theo dõi và dừng giám sát`);
     await saveState(true);
@@ -2506,10 +2572,11 @@
     state.settings.maxPrice = num($("ccMaxPrice").value, 12000);
     state.settings.maxCpm = num($("ccMaxCpm").value, 50000);
     state.settings.maxCpc = num($("ccMaxCpc").value, 800);
-    // Cờ chế độ CPL/CPC/Kết hợp CPC: ưu tiên giá trị đã lưu ở bảng Auto-Pause
+    // Cờ chế độ CPL/CPC/Kết hợp CPC/Kết hợp CPM: ưu tiên giá trị đã lưu ở bảng Auto-Pause
     const apCplEl = $("apUseCpl");
     const apCpcEl = $("apUseCpc");
     const apComboEl = $("apUseCpcCombo");
+    const apCpmEl = $("apUseCpm");
     state.settings.useCpl = apCplEl
       ? apCplEl.checked
       : !!state.settings.useCpl;
@@ -2519,13 +2586,21 @@
     state.settings.useCpcCombo = apComboEl
       ? apComboEl.checked
       : !!state.settings.useCpcCombo;
+    state.settings.useCpm = apCpmEl
+      ? apCpmEl.checked
+      : !!state.settings.useCpm;
     $("ccUseCpl").checked = state.settings.useCpl;
     $("ccUseCpc").checked = state.settings.useCpc;
     $("ccUseCpcCombo").checked = state.settings.useCpcCombo;
+    $("ccUseCpm").checked = state.settings.useCpm;
     // Ẩn/hiện ô ngưỡng CPC toàn cục theo chế độ combo
     const ccCpcCol = $("ccMaxCpcCol");
     if (ccCpcCol)
       ccCpcCol.style.display = state.settings.useCpcCombo ? "" : "none";
+    // Ẩn/hiện ô ngưỡng CPM toàn cục theo chế độ combo CPM
+    const ccCpmCol = $("ccMaxCpmCol");
+    if (ccCpmCol)
+      ccCpmCol.style.display = state.settings.useCpm ? "" : "none";
     // Ẩn/hiện ghi chú chế độ CPL (giải thích quy tắc nâng ngưỡng theo Inbox)
     const syncCplHint = () => {
       const hint = $("ccCplHint");
@@ -2544,6 +2619,25 @@
     // ⚡ Nút nhanh giám sát / bỏ giám sát toàn bộ nhóm
     $("ccBtnMonitorAll")?.addEventListener("click", doMonitorAll);
     $("ccBtnUnmonitorAll")?.addEventListener("click", doUnmonitorAll);
+    // ⚠️ Mỗi lần user tick/bỏ tick trên bảng → cập nhật ngay state.selected
+    //    để lựa chọn không bị mất khi bảng render lại (quét / đổi ngưỡng).
+    $("ccTableBody")?.addEventListener("change", (e) => {
+      const cb = e.target;
+      if (!cb.classList?.contains("cc-check")) return;
+      const id = String(cb.value);
+      if (cb.checked) state.selected.add(id);
+      else state.selected.delete(id);
+      // Đồng bộ nút "chọn tất cả"
+      const all = $("ccSelectAll");
+      if (all) {
+        const boxes = document.querySelectorAll("#ccTableBody .cc-check");
+        const n = boxes.length;
+        const on = Array.from(boxes).filter((b) => b.checked).length;
+        all.checked = n > 0 && on === n;
+        all.indeterminate = on > 0 && on < n;
+      }
+    });
+
     $("ccSelectAll")?.addEventListener("change", async (e) => {
       // ⚠️ Bảng render theo LÔ (bất đồng bộ) → chờ render xong để tick
       //    được đủ mọi dòng, không bỏ sót dòng chưa kịp chèn vào DOM.
@@ -2551,6 +2645,12 @@
       document
         .querySelectorAll("#ccTableBody .cc-check")
         .forEach((cb) => (cb.checked = e.target.checked));
+      // Lưu lựa chọn vào RAM (không phụ thuộc DOM)
+      state.selected = new Set(
+        Array.from(document.querySelectorAll("#ccTableBody .cc-check"))
+          .filter((cb) => cb.checked)
+          .map((cb) => String(cb.value)),
+      );
     });
 
     // Lưu ngưỡng chung khi thay đổi (đồng bộ 2 chiều với bảng Auto-Pause)
@@ -2562,6 +2662,7 @@
       state.settings.useCpl = !!$("ccUseCpl").checked;
       state.settings.useCpc = !!$("ccUseCpc").checked;
       state.settings.useCpcCombo = !!$("ccUseCpcCombo").checked;
+      state.settings.useCpm = !!$("ccUseCpm").checked;
       // Đồng bộ sang bảng Auto-Pause
       syncGlobalThreshold("maxSpend", state.settings.maxSpend);
       syncGlobalThreshold("maxPrice", state.settings.maxPrice);
@@ -2586,7 +2687,9 @@
             (state.settings.useCpcCombo
               ? ` · CPC ${money(state.settings.maxCpc)} đ`
               : "") +
-            ` · CPM ${money(state.settings.maxCpm)} đ`,
+            (state.settings.useCpm
+              ? ` · CPM ${money(state.settings.maxCpm)} đ`
+              : ""),
           "ok",
         );
       }
@@ -2649,6 +2752,12 @@
       if (cpcCol) cpcCol.style.display = e.target.checked ? "" : "none";
       persistSettings();
     });
+    $("ccUseCpm")?.addEventListener("change", (e) => {
+      // Ẩn/hiện ô ngưỡng CPM toàn cục theo chế độ combo CPM
+      const cpmCol = $("ccMaxCpmCol");
+      if (cpmCol) cpmCol.style.display = e.target.checked ? "" : "none";
+      persistSettings();
+    });
     $("ccAutoScan")?.addEventListener("change", async (e) => {
       state.autoScan = e.target.checked;
       if (state.autoScan && state.running) {
@@ -2662,11 +2771,12 @@
       await saveState(true);
     });
 
-    // Đồng bộ cờ chế độ CPL/CPC/Kết hợp CPC sang bảng Auto-Pause (2 chiều)
+    // Đồng bộ cờ chế độ CPL/CPC/Kết hợp CPC/Kết hợp CPM sang bảng Auto-Pause (2 chiều)
     const syncModeFlags = () => {
       const apCpl = document.getElementById("apUseCpl");
       const apCpc = document.getElementById("apUseCpc");
       const apCombo = document.getElementById("apUseCpcCombo");
+      const apCpm = document.getElementById("apUseCpm");
       if (apCpl && apCpl.checked !== !!$("ccUseCpl")?.checked) {
         apCpl.checked = !!$("ccUseCpl")?.checked;
         apCpl.dispatchEvent(new Event("change", { bubbles: true }));
@@ -2679,10 +2789,15 @@
         apCombo.checked = !!$("ccUseCpcCombo")?.checked;
         apCombo.dispatchEvent(new Event("change", { bubbles: true }));
       }
+      if (apCpm && apCpm.checked !== !!$("ccUseCpm")?.checked) {
+        apCpm.checked = !!$("ccUseCpm")?.checked;
+        apCpm.dispatchEvent(new Event("change", { bubbles: true }));
+      }
     };
     $("ccUseCpl")?.addEventListener("change", syncModeFlags);
     $("ccUseCpc")?.addEventListener("change", syncModeFlags);
     $("ccUseCpcCombo")?.addEventListener("change", syncModeFlags);
+    $("ccUseCpm")?.addEventListener("change", syncModeFlags);
     syncModeFlags();
 
     // Nút trong bảng (dùng event delegation)
@@ -2697,10 +2812,9 @@
         state.monitored = state.monitored.filter(
           (x) => String(x.adsetId) !== String(id),
         );
+        state.selected.delete(String(id));
         saveState(true);
         renderAll();
-      } else if (t.classList?.contains("cc-btn-resume")) {
-        doResumeAdset(t.getAttribute("data-id"));
       } else if (t.classList?.contains("cc-btn-del-paused")) {
         removeAutoPaused(t.getAttribute("data-id"));
       } else if (t.classList?.contains("cc-btn-resume-paused")) {

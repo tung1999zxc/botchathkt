@@ -1,0 +1,272 @@
+/* ============================================================================
+   🎨 THEME 3D NEON FUTURISTIC — Popup Ads Manager Pro TL_
+   ========================================================================== */
+
+:root {
+  --bg-0: #04060c;
+  --bg-1: #080d18;
+  --surface: rgba(16, 23, 40, .78);
+  --surface-solid: #101828;
+  --line: rgba(125, 165, 255, .16);
+  --line-strong: rgba(125, 165, 255, .34);
+  --text: #e8eefb;
+  --text-2: #b7c4dc;
+  --text-dim: #8595b1;
+  --text-mute: #64748b;
+  --cyan: #22d3ee;
+  --cyan-2: #67e8f9;
+  --violet: #8b5cf6;
+  --purple-2: #b5a3ed;
+  --pink: #ec4899;
+  --green: #22c55e;
+  --red: #ef4444;
+  --amber: #f59e0b;
+  --radius: 14px;
+  --radius-sm: 11px;
+  --ease: cubic-bezier(.22, 1, .36, 1);
+  --sh-3d:
+    0 20px 44px -20px rgba(0, 0, 0, .92),
+    0 6px 16px -8px rgba(0, 0, 0, .70),
+    inset 0 1px 0 rgba(255, 255, 255, .07);
+  --sh-inset: inset 0 2px 6px rgba(0, 0, 0, .55), inset 0 -1px 0 rgba(255, 255, 255, .05);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(103, 232, 249, .38) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(8, 13, 24, .6);
+  border-radius: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, var(--cyan-2), var(--violet));
+  border-radius: 10px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+body {
+  font-family: "Segoe UI Variable Display", "Segoe UI", Inter, Tahoma, Verdana, sans-serif !important;
+  background-color: var(--bg-0) !important;
+  color: var(--text) !important;
+  width: 500px;
+  padding: 18px;
+  margin: 0;
+  position: relative;
+}
+
+/* Quầng sáng neon tĩnh (không animate → nhẹ GPU) */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(600px 400px at 6% -12%, rgba(34, 211, 238, .22), transparent 62%),
+    radial-gradient(560px 380px at 98% 6%, rgba(168, 85, 247, .24), transparent 64%);
+}
+
+/* Lưới kỹ thuật */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-image:
+    linear-gradient(rgba(125, 165, 255, .055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(125, 165, 255, .055) 1px, transparent 1px);
+  background-size: 40px 40px;
+  mask-image: radial-gradient(ellipse 120% 70% at 50% 0%, #000 20%, transparent 80%);
+  -webkit-mask-image: radial-gradient(ellipse 120% 70% at 50% 0%, #000 20%, transparent 80%);
+}
+
+body > * {
+  position: relative;
+  z-index: 2;
+}
+
+h2 {
+  color: transparent !important;
+  background: linear-gradient(96deg, var(--cyan-2) 0%, #a5b4fc 40%, var(--purple-2) 70%, var(--pink) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  text-align: center;
+  margin-top: 0;
+  text-shadow: 0 0 26px rgba(103, 232, 249, .22);
+}
+
+label {
+  font-size: 12.5px;
+  font-weight: 800;
+  margin-bottom: 6px;
+  display: block;
+  color: var(--text-2);
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+
+input,
+textarea {
+  width: 100%;
+  padding: 11px 13px;
+  margin-bottom: 16px;
+  background: linear-gradient(180deg, rgba(2, 5, 12, .78), rgba(10, 16, 28, .62)) !important;
+  border: 1px solid var(--line) !important;
+  color: var(--text) !important;
+  border-radius: var(--radius-sm) !important;
+  box-sizing: border-box;
+  box-shadow: var(--sh-inset) !important;
+  font-family: "Cascadia Mono", Consolas, "Courier New", monospace;
+  font-size: 13px;
+  transition: border-color .25s var(--ease), box-shadow .25s var(--ease);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-mute);
+}
+
+input:focus,
+textarea:focus {
+  outline: none;
+  border-color: var(--cyan) !important;
+  box-shadow: var(--sh-inset), 0 0 0 3px rgba(34, 211, 238, .20), 0 0 22px -6px rgba(34, 211, 238, .85) !important;
+}
+
+/* Nút 3D tương lai */
+button {
+  width: 100%;
+  padding: 13px;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, .26), rgba(255, 255, 255, .04) 46%, rgba(0, 0, 0, .16)),
+    linear-gradient(135deg, #1d4ed8 0%, #3b82f6 50%, #22d3ee 140%) !important;
+  color: #fff !important;
+  font-weight: 800 !important;
+  letter-spacing: .03em;
+  border: 1px solid rgba(255, 255, 255, .18) !important;
+  border-radius: var(--radius-sm) !important;
+  box-shadow:
+    0 12px 26px -12px rgba(0, 0, 0, .92),
+    inset 0 1px 0 rgba(255, 255, 255, .38),
+    inset 0 -3px 0 rgba(0, 0, 0, .32),
+    0 0 20px -8px rgba(59, 130, 246, .95) !important;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .45);
+  cursor: pointer;
+  transition: transform .22s var(--ease), box-shadow .28s var(--ease), filter .25s var(--ease);
+}
+
+/* Ánh sáng quét ngang */
+button::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -140%;
+  width: 60%;
+  height: 100%;
+  pointer-events: none;
+  background: linear-gradient(105deg, transparent, rgba(255, 255, 255, .55), transparent);
+  transform: skewX(-22deg);
+  transition: left .65s var(--ease);
+  z-index: 3;
+}
+
+button:hover::after {
+  left: 130%;
+}
+
+button:hover {
+  transform: translateY(-2px) scale(1.015);
+  filter: brightness(1.12) saturate(1.1);
+  box-shadow:
+    0 18px 34px -12px rgba(0, 0, 0, .95),
+    inset 0 1px 0 rgba(255, 255, 255, .5),
+    inset 0 -3px 0 rgba(0, 0, 0, .32),
+    0 0 30px -6px rgba(103, 232, 249, 1) !important;
+}
+
+button:active {
+  transform: translateY(1px) scale(.985);
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 18px;
+  font-size: 13px;
+  background: rgba(10, 16, 28, .6);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: var(--sh-3d);
+}
+
+th,
+td {
+  padding: 11px 10px;
+  border-bottom: 1px solid rgba(125, 165, 255, .12);
+  text-align: left;
+  color: var(--text-2);
+}
+
+th {
+  background: linear-gradient(180deg, rgba(34, 211, 238, .16), rgba(168, 85, 247, .10)) !important;
+  color: var(--cyan-2) !important;
+  text-shadow: 0 0 14px rgba(103, 232, 249, .5);
+  border-bottom: 2px solid rgba(103, 232, 249, .5) !important;
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: .05em;
+}
+
+tbody tr:hover {
+  background: rgba(34, 211, 238, .07);
+}
+
+.text-red {
+  color: #fca5a5 !important;
+}
+
+.text-green {
+  color: #6ee7b7 !important;
+  background: rgba(16, 185, 129, .22) !important;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(52, 211, 153, .35);
+  display: inline-block;
+}
+
+.text-yellow {
+  color: #fcd34d !important;
+}
+
+#loading {
+  display: none;
+  text-align: center;
+  color: var(--cyan-2);
+  margin: 12px 0;
+  font-weight: 800;
+  text-shadow: 0 0 16px rgba(103, 232, 249, .6);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: .001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .001ms !important;
+  }
+}

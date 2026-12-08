@@ -1517,7 +1517,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     let allActList = []; // danh sách TKQC đầy đủ
     let filteredActList = []; // danh sách sau khi lọc tìm kiếm
     let actCurrentFilter = "all"; // all | active | inactive
-    const MAX_ACT_SELECT = 5; // giới hạn tối đa số TKQC được chọn
+    const MAX_ACT_SELECT = 10; // giới hạn tối đa số TKQC được chọn
 
     const getActCheckedIds = () =>
       Array.from(

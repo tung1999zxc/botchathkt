@@ -7,8 +7,15 @@ node_modules/
 # File tam sinh khi test
 _worker_test.mjs
 _worker_verify.mjs
+_worker_it.mjs
+_worker_dec.mjs
+_worker_it.mjs
 
 # KHONG commit khoa rieng / file chua khoa
 *.pem
 *.key
 _keys.local.js
+
+# BAN BUILD PHAT TAN — KHONG commit (chi dung de gui cho nhan vien)
+dist/
+dist_test/

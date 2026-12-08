@@ -644,8 +644,7 @@
     //     cùng lúc (đặc biệt đúng 00:00 khi sang ngày mới, mốc cũ = 0 →
     //     cả hai đều thấy diff > 0 → cả hai đều nâng).
     //     Dùng khoá lưu trong storage: ai giành được khoá thì mới nâng.
-    const lockKey = `${channel || "legacy"}:${id}`;
-    // ⚠️ KHOÁ PHẢI ĐỌC/GHI STORAGE NGAY (không gộp trong phiên):
+    const lockKey = `${channel || "legacy"}:${id}`;    // ⚠️ KHOÁ PHẢI ĐỌC/GHI STORAGE NGAY (không gộp trong phiên):
     //    UI realtime (dashboard.js) cũng gọi raiseThresholdForAdset → nếu
     //    background chỉ đọc lock trong RAM, nó sẽ KHÔNG thấy khoá do UI vừa
     //    giành → cả hai cùng nâng → nhân đôi ngưỡng.
@@ -674,7 +673,42 @@
     await storageSet({ [KEY_RAISE_LOCK]: locks });
 
     // maxSpend mới = ngưỡng cũ + (ngưỡng giá × số KQ tăng thêm)
-    const newMaxSpend = currentMaxSpend + currentMaxPrice * diff;
+    // ⚠️ BƯỚC 4: chính sách nâng do SERVER kiểm soát qua /api/rules:
+    //   - raiseMultiplier : hệ số nhân (mặc định 1 = giữ nguyên hành vi cũ)
+    //   - raiseMaxPerDay  : trần tổng mức nâng trong 1 ngày (0 = không giới hạn)
+    //   - raiseEnabled=false → KHÔNG nâng ngưỡng (admin tắt từ xa)
+    if (opts.raiseEnabled === false) {
+      // Admin đã tắt nâng ngưỡng từ xa → giữ nguyên ngưỡng, vẫn ghi mốc
+      // (để không nâng 2 lần khi bật lại).
+      configs[id] = {
+        ...local,
+        maxSpend: currentMaxSpend,
+        maxPrice: currentMaxPrice,
+        maxCpm: currentMaxCpm,
+        maxCpc: currentMaxCpc,
+        __day: today,
+      };
+      await setConfigs(configs);
+      prevMap[id] = cur;
+      await setPrevMap(prevMap, channel);
+      return {
+        raised: false,
+        diff: 0,
+        disabled: true,
+        currentMaxSpend,
+        newMaxSpend: currentMaxSpend,
+        currentMaxPrice,
+        currentMaxCpm,
+        currentMaxCpc,
+      };
+    }
+    const raiseMult = num(opts.raiseMultiplier, 1);
+    let newMaxSpend = currentMaxSpend + currentMaxPrice * diff * raiseMult;
+    const raiseCap = num(opts.raiseMaxPerDay, 0);
+    if (raiseCap > 0) {
+      const added = newMaxSpend - currentMaxSpend;
+      if (added > raiseCap) newMaxSpend = currentMaxSpend + raiseCap;
+    }
 
     configs[id] = {
       ...local,
@@ -1895,6 +1929,37 @@
    *   - Dùng cho lần quét "xem chỉ số" khi user vừa chọn TKQC.
    */
   async function runScan(opts = {}) {
+    // 🔐 VAN AN TOAN CUNG: chặn ngay tại lõi quét — kể cả khi ai đó gọi
+    //    runScan() trực tiếp (dashboard, console, DevTools) khi license
+    //    không hợp lệ. Đây là "tầng rào" cuối cùng.
+    if (typeof global.LicenseCore !== "undefined" && global.LicenseCore) {
+      try {
+        const lic = await global.LicenseCore.check();
+        if (!lic || !lic.allowed) {
+          console.warn(
+            `[CAMP CORE] ⛔ License không hợp lệ (state=${
+              lic?.state || "?"
+            }) → dừng quét.`,
+          );
+          return {
+            ok: false,
+            error: "Chưa kích hoạt bản quyền",
+            code: "license_required",
+          };
+        }
+      } catch (e) {
+        console.error(
+          "[CAMP CORE] ⛔ Lỗi kiểm tra license → dừng quét:",
+          e?.message || e,
+        );
+        return {
+          ok: false,
+          error: "Lỗi kiểm tra bản quyền",
+          code: "license_check_failed",
+        };
+      }
+    }
+
     const READ_ONLY = !!opts.readOnly;
     if (_scanInFlight) {
       console.log("[CAMP CORE] Đang quét → bỏ qua lần này (chống chồng).");
@@ -1944,6 +2009,61 @@
         ),
         useCpm: !!(ccState.settings?.useCpm || apState.useCpm),
       };
+
+      // ---- 0.5 (BƯỚC 4) BẢNG LUẬT TỪ SERVER ----
+      // Server có thể ghi đè ngưỡng/cờ chế độ theo plan (KV "rules:default" /
+      // "rules:plan:<plan>"). Khi có → SERVER là chuẩn (client chỉ hiển thị).
+      // Không có / lỗi mạng → giữ nguyên cấu hình cục bộ (không hỏng).
+      try {
+        const DE = global.DecisionEngine;
+        if (DE && typeof DE.getServerRules === "function") {
+          const lic = global.LicenseCore;
+          let plan = "";
+          if (lic && typeof lic.getLicense === "function") {
+            const l = await lic.getLicense();
+            plan = (l && l.plan) || "";
+          }
+          const rules = await DE.getServerRules(plan);
+          if (rules && typeof rules === "object") {
+            const applied = [];
+            for (const f of [
+              "maxSpend",
+              "maxPrice",
+              "maxCpm",
+              "maxCpc",
+              "raiseMultiplier",
+              "raiseMaxPerDay",
+            ]) {
+              if (rules[f] !== undefined && Number.isFinite(Number(rules[f]))) {
+                settings[f] = Number(rules[f]);
+                applied.push(f);
+              }
+            }
+            for (const f of [
+              "useCpl",
+              "useCpc",
+              "useCpcCombo",
+              "useCpm",
+              "raiseEnabled",
+            ]) {
+              if (typeof rules[f] === "boolean") {
+                settings[f] = rules[f];
+                applied.push(f);
+              }
+            }
+            if (applied.length) {
+              console.log(
+                `[CAMP CORE] ☁️ Áp dụng bảng luật từ server: ${applied.join(", ")}`,
+              );
+            }
+          }
+        }
+      } catch (e) {
+        console.warn(
+          "[CAMP CORE] Không lấy được bảng luật server → dùng cấu hình cục bộ:",
+          e?.message || e,
+        );
+      }
 
       // (I) SANG NGÀY MỚI — RESET MỐC SO SÁNH + ĐƯA NGƯỠNG RIÊNG VỀ NGƯỠNG CHUNG.
       //     ⚠️ Dùng KEY RIÊNG ("camp_core_day") do BACKGROUND ghi — KHÔNG dùng
@@ -2056,6 +2176,10 @@
             channel: row.raiseChannel || "",
             // (J) readOnly → KHÔNG nâng ngưỡng, chỉ ghi mốc nền nếu chưa có.
             readOnly: READ_ONLY,
+            // (BƯỚC 4) Chính sách nâng do server kiểm soát.
+            raiseEnabled: settings.raiseEnabled,
+            raiseMultiplier: settings.raiseMultiplier,
+            raiseMaxPerDay: settings.raiseMaxPerDay,
           },
         );
         if (res2.skipped) {
@@ -2101,6 +2225,11 @@
       const newlyPaused = [];
 
       if (!READ_ONLY && monitored.length > 0) {
+        // ---- 3.1 Thu thập ứng viên TẮT (chưa quyết định) ----
+        // ⚠️ BƯỚC 4: quyết định TẮT/BẬT/NÂNG do SERVER quyết định (Worker).
+        //    Client chỉ thu thập số liệu + thực thi (POST status Facebook).
+        //    Có fallback cục bộ trong DecisionEngine nếu server lỗi.
+        const pauseCandidates = [];
         for (const m of monitored) {
           const row = allRows.find(
             (r) => String(r.adsetId) === String(m.adsetId),
@@ -2110,17 +2239,94 @@
           if (!row.isCampaignActive) continue;
 
           const lim = await limitsFor(row.adsetId, settings);
-          const priceBreached =
-            row.resultCount === 0 || row.price > lim.maxPrice;
-          const spendOk = row.spend > lim.maxSpend;
-          // CPM chỉ là điều kiện khi bật chế độ "Kết hợp CPM"
-          const cpmOk = !settings.useCpm || row.cpm > lim.maxCpm;
-          const cpcOk = row.cpcNum === 0 || row.cpcNum > lim.maxCpc;
+          pauseCandidates.push({ row, lim });
+        }
 
-          // Mặc định: 2 điều kiện (tiêu + giá).
-          // Bật "Kết hợp CPM" → +CPM. Bật "Kết hợp CPC" → +CPC.
-          const breached =
-            spendOk && priceBreached && cpmOk && (settings.useCpcCombo ? cpcOk : true);
+        // ---- 3.2 HỎI SERVER (1 lần cho cả vòng quét) ----
+        let pauseDecisions = {};
+        let decisionSource = "local";
+        if (pauseCandidates.length > 0) {
+          const DE = global.DecisionEngine;
+          if (DE && typeof DE.decidePause === "function") {
+            try {
+              const resDec = await DE.decidePause(                pauseCandidates.map((c) => ({
+                  id: String(c.row.adsetId),
+                  maxSpend: c.lim.maxSpend,
+                  maxPrice: c.lim.maxPrice,
+                  maxCpm: c.lim.maxCpm,
+                  maxCpc: c.lim.maxCpc,
+                  spend: c.row.spend,
+                  price: c.row.price,
+                  cpm: c.row.cpm,
+                  cpcNum: c.row.cpcNum,
+                  resultCount: c.row.resultCount,
+                })),
+                settings,
+              );
+              if (resDec && resDec.ok) {
+                pauseDecisions = resDec.decisions || {};
+                decisionSource = resDec.source || "local";
+              }
+            } catch (e) {
+              console.warn(
+                "[CAMP CORE] Lỗi khi hỏi server quyết định TẮT → dùng luật cục bộ:",
+                e?.message || e,
+              );
+            }
+          }
+        }
+        if (decisionSource === "server") {
+          console.log(
+            `[CAMP CORE] ☁️ Quyết định TẮT do SERVER quyết định (${pauseCandidates.length} nhóm).`,
+          );
+        }
+
+        // ---- 3.3 Thực thi quyết định ----
+        for (const cand of pauseCandidates) {
+          const row = cand.row;
+          const lim = cand.lim;
+
+          // Lấy quyết định từ server; nếu server không trả về mục này
+          // → tự tính bằng luật cục bộ (đảm bảo KHÔNG bỏ sót nhóm).
+          let d = pauseDecisions[String(row.adsetId)];
+          if (!d) {
+            const DE = global.DecisionEngine;
+            if (DE && typeof DE.localPauseDecision === "function") {
+              d = DE.localPauseDecision(
+                {
+                  maxSpend: lim.maxSpend,
+                  maxPrice: lim.maxPrice,
+                  maxCpm: lim.maxCpm,
+                  maxCpc: lim.maxCpc,
+                  spend: row.spend,
+                  price: row.price,
+                  cpm: row.cpm,
+                  cpcNum: row.cpcNum,
+                  resultCount: row.resultCount,
+                },
+                settings,
+              );
+            } else {
+              // Không có DecisionEngine (trường hợp cực hiếm) → giữ
+              // đúng công thức cũ để không hỏng chức năng.
+              const priceBreached =
+                row.resultCount === 0 || row.price > lim.maxPrice;
+              const spendOk = row.spend > lim.maxSpend;
+              const cpmOk = !settings.useCpm || row.cpm > lim.maxCpm;
+              const cpcOk = row.cpcNum === 0 || row.cpcNum > lim.maxCpc;
+              d = {
+                breached:
+                  spendOk &&
+                  priceBreached &&
+                  cpmOk &&
+                  (settings.useCpcCombo ? cpcOk : true),
+                cpmOk,
+                cpcOk,
+              };
+            }
+          }
+
+          const breached = !!d.breached;
           if (!breached) continue;
 
           const res3 = await setAdsetStatus(token, row.adsetId, "PAUSED");
@@ -2219,7 +2425,11 @@
       // ---- 4. BẬT LẠI NHÓM ĐÃ TẮT TỰ ĐỘNG ----
       // (J) readOnly → BỎ QUA bước bật lại (không đụng trạng thái FB).
       const ccState2 = await getCcState();
-      for (const p of READ_ONLY ? [] : ccState2.autoPaused) {
+      // ---- 4.1 Thu thập ứng viên BẬT LẠI ----
+      // ⚠️ BƯỚC 4: quyết định BẬT LẠI do SERVER quyết định (Worker).
+      const resumeList = READ_ONLY ? [] : ccState2.autoPaused;
+      const resumeCandidates = [];
+      for (const p of resumeList) {
         const row = allRows.find(
           (r) => String(r.adsetId) === String(p.adsetId),
         );
@@ -2256,29 +2466,102 @@
 
         // Nâng ngưỡng tiêu theo số KQ mới phát sinh lúc đang bị tắt
         const shared = await limitsFor(p.adsetId, settings);
-        const newMaxSpend = Math.max(
-          baseLim.maxSpend + baseLim.maxPrice * newResults,
-          shared.maxSpend || 0,
-        );
 
-        // (F) ĐIỀU KIỆN BẬT LẠI — KHÔNG DÙNG CPM
-        //   CPM chỉ dùng để TẮT nhóm, KHÔNG dùng để BẬT LẠI:
-        //   CPM tụt xuống chỉ vì ngừng chi tiêu, không có nghĩa
-        //   nhóm đã chạy lại được tốt hơn.
-        //   - priceOk: đã có KQ MỚI và giá/KQ mới <= ngưỡng giá
-        //   - spendOk: tổng chi tiêu <= ngưỡng tiêu (đã nâng theo KQ mới)
-        //   - cpcOk  : CPC <= ngưỡng CPC (chỉ ở chế độ Kết hợp CPC)
-        const priceOk = newResults > 0 && newPrice <= baseLim.maxPrice;
-        const spendOk = row.spend <= newMaxSpend;
+        resumeCandidates.push({
+          p,
+          row,
+          baseLim,
+          resumeChannel,
+          currentCount,
+          newResults,
+          newPrice,
+          sharedMaxSpend: shared.maxSpend || 0,
+        });
+      }
 
-        let canResume;
-        if (settings.useCpcCombo) {
-          const cpcOk =
-            row.cpcNum > 0 && row.cpcNum <= baseLim.maxCpc;
-          canResume = cpcOk && priceOk && spendOk;
-        } else {
-          canResume = priceOk || spendOk;
+      // ---- 4.2 HỎI SERVER (1 lần cho cả vòng quét) ----
+      let resumeDecisions = {};
+      if (resumeCandidates.length > 0) {
+        const DE = global.DecisionEngine;
+        if (DE && typeof DE.decideResume === "function") {
+          try {
+            const resDec = await DE.decideResume(
+              resumeCandidates.map((c) => ({
+                id: String(c.p.adsetId),
+                maxSpend: c.baseLim.maxSpend,
+                maxPrice: c.baseLim.maxPrice,
+                maxCpc: c.baseLim.maxCpc,
+                newResults: c.newResults,
+                newPrice:
+                  c.newPrice === Infinity ? Number.MAX_SAFE_INTEGER : c.newPrice,
+                spend: c.row.spend,
+                sharedMaxSpend: c.sharedMaxSpend,
+                cpcNum: c.row.cpcNum,
+              })),
+              settings,
+            );
+            if (resDec && resDec.ok) {
+              resumeDecisions = resDec.decisions || {};
+            }
+          } catch (e) {
+            console.warn(
+              "[CAMP CORE] Lỗi khi hỏi server quyết định BẬT LẠI → dùng luật cục bộ:",
+              e?.message || e,
+            );
+          }
         }
+      }
+
+      // ---- 4.3 Thực thi quyết định ----
+      for (const cand of resumeCandidates) {
+        const p = cand.p;
+        const row = cand.row;
+        const baseLim = cand.baseLim;
+        const newResults = cand.newResults;
+        const newPrice = cand.newPrice;
+        const currentCount = cand.currentCount;
+        const resumeChannel = cand.resumeChannel;
+
+        // Quyết định từ server (fallback cục bộ nếu thiếu).
+        let d = resumeDecisions[String(p.adsetId)];
+        if (!d) {
+          const DE = global.DecisionEngine;
+          if (DE && typeof DE.localResumeDecision === "function") {
+            d = DE.localResumeDecision(
+              {
+                maxSpend: baseLim.maxSpend,
+                maxPrice: baseLim.maxPrice,
+                maxCpc: baseLim.maxCpc,
+                newResults,
+                newPrice:
+                  newPrice === Infinity ? Number.MAX_SAFE_INTEGER : newPrice,
+                spend: row.spend,
+                sharedMaxSpend: cand.sharedMaxSpend,
+                cpcNum: row.cpcNum,
+              },
+              settings,
+            );
+          } else {
+            const newMaxSpendLocal = Math.max(
+              baseLim.maxSpend + baseLim.maxPrice * newResults,
+              cand.sharedMaxSpend || 0,
+            );
+            const priceOk = newResults > 0 && newPrice <= baseLim.maxPrice;
+            const spendOk = row.spend <= newMaxSpendLocal;
+            d = {
+              canResume: settings.useCpcCombo
+                ? row.cpcNum > 0 && row.cpcNum <= baseLim.maxCpc && priceOk && spendOk
+                : priceOk || spendOk,
+              newMaxSpend: newMaxSpendLocal,
+              priceOk,
+              spendOk,
+            };
+          }
+        }
+
+        const canResume = !!d.canResume;
+        const newMaxSpend = num(d.newMaxSpend, 0);
+        const priceOk = !!d.priceOk;
         if (!canResume) continue;
 
         const res4 = await setAdsetStatus(token, p.adsetId, "ACTIVE");

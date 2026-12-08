@@ -7,13 +7,20 @@
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
     "tail": "wrangler tail",
-    "test": "node test_license.js && node test_core.js && node test_integration.js",
+    "build": "node build.js",
+    "build:debug": "node build.js --no-obfuscate",
+    "test": "node test_license.js && node test_core.js && node test_integration.js && node test_decision.js && node test_build.js",
     "test:server": "node test_license.js",
     "test:core": "node test_core.js",
     "test:integration": "node test_integration.js",
-    "keys": "node _gen_keys.js"
+    "test:decision": "node test_decision.js",
+    "test:build": "node test_build.js",
+    "keys": "node gen_keys.js"
   },
   "devDependencies": {
+    "archiver": "^8.0.0",
+    "javascript-obfuscator": "^5.11.0",
+    "terser": "^5.51.4",
     "wrangler": "^4.168.0"
   }
 }

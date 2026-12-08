@@ -39,6 +39,33 @@ id = "0568ad83a0b74ab094d69bcc20b2f610"
 #   FB_APP_SECRET   (Secret)  - App Secret Facebook
 #   REDIRECT_URI    (Text)    - https://license-kv.<ten-cua-ban>.workers.dev/callback
 #   EXT_ORIGIN      (Text)    - chrome-extension://<EXTENSION_ID>
+#   TELEGRAM_BOT_TOKEN (Secret) - bot token Telegram mac dinh cua admin.
+#                                  Token nay KHONG con trong extension; client goi
+#                                  proxy /telegram/send + /telegram/getUpdates.
+#   LICENSE_PRIVATE_KEY (Secret) - khoa rieng P-256 de ky payload license.
 #
 # KHONG dat secret trong file nay - Wrangler se commit len git.
+# --------------------------------------------------------------------------
+#
+# --------------------------------------------------------------------------
+# BANG LUAT QUYET DINH (BƯỚC 4) — luu trong KV, KHONG phai Secret
+# --------------------------------------------------------------------------
+# Client goi GET /api/rules de lay bang luat, POST /api/decide de xin quyet
+# dinh TAT / BAT LAI / NANG NGUONG. Admin quan tri qua:
+#
+#   curl -X POST https://<worker>/admin/api/rules \
+#        -H "Content-Type: application/json" \
+#        -H "Cookie: lic_admin=<token>" \
+#        -d '{"maxSpend":15000,"maxPrice":15000,"raiseMultiplier":1,"raiseEnabled":true}'
+#
+# Cac KEY trong KV:
+#   "rules:default"      → ap dung cho moi plan
+#   "rules:plan:<plan>"  → ghi de cho 1 plan (uu tien cao hon)
+#
+# Truong hop hop le:
+#   maxSpend, maxPrice, maxCpm, maxCpc     (so)
+#   useCpl, useCpc, useCpcCombo, useCpm     (bool)
+#   raiseEnabled                            (bool) - admin tat nang nguong tu xa
+#   raiseMultiplier                         (so)  - he so nang (1 = mac dinh)
+#   raiseMaxPerDay                          (so)  - tran nang trong 1 ngay (0 = khong gioi han)
 # --------------------------------------------------------------------------

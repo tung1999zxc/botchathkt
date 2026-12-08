@@ -479,6 +479,246 @@ async function main() {
     ok(true, "Device moi bi tu choi (gioi han may) - khong can payload");
   }
 
+  console.log("\n=== 26. TELEGRAM PROXY (bot token tren Worker) ===");
+  // Worker co Secret TELEGRAM_BOT_TOKEN -> proxy hoat dong
+  const envTg = { ...env, TELEGRAM_BOT_TOKEN: "1234567890:AAHtestTOKENtestTOKENtestTOKENtestTOK" };
+  const workerTg = await loadWorker();
+
+  r = await workerTg.fetch(new Request(BASE + "/telegram/config"), envTg, {});
+  j = await r.json();
+  ok(j.ok === true && j.hasBot === true, "GET /telegram/config bao co bot da duoc cau hinh", JSON.stringify(j));
+
+  // Chua co Secret -> bao loi cau hinh (khong lo token ra ngoai)
+  r = await workerTg.fetch(new Request(BASE + "/telegram/config"), env, {});
+  j = await r.json();
+  ok(j.ok === true && j.hasBot === false, "Khong co Secret -> hasBot=false", JSON.stringify(j));
+
+  // Chua co chatIds -> bao loi
+  r = await workerTg.fetch(
+    new Request(BASE + "/telegram/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hello" }),
+    }),
+    envTg,
+    {},
+  );
+  j = await r.json();
+  ok(j.ok === false && j.missingChatId === true, "Thieu chatIds -> bao loi ro rang", JSON.stringify(j));
+
+  // Khong co Secret -> tra loi cau hinh
+  r = await workerTg.fetch(
+    new Request(BASE + "/telegram/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hello", chatIds: ["123"] }),
+    }),
+    env,
+    {},
+  );
+  j = await r.json();
+  ok(j.ok === false && j.code === "not_configured", "Khong co Secret -> code=not_configured", JSON.stringify(j));
+
+  console.log("\n=== 27. BO QUY TAC QUYET DINH (decision engine tren server) ===");
+
+  // Đăng nhập lại (session đã bị xoá ở test 17)
+  r = await fetchIt(
+    new Request(BASE + "/admin/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "test-admin-pass" }),
+    }),
+  );
+  const cookie3 = (r.headers.get("Set-Cookie") || "").split(";")[0];
+  ok(!!cookie3, "Dang nhap lai de quan tri bang luat");
+
+  // 27.1 GET /api/rules — chưa có ghi đè → rules rỗng
+  r = await fetchIt(new Request(BASE + "/api/rules"));
+  j = await r.json();
+  ok(
+    r.status === 200 && j.ok === true && j.rules && Object.keys(j.rules).length === 0,
+    "GET /api/rules (chua co cau hinh) -> rules rong",
+    JSON.stringify(j),
+  );
+
+  // 27.2 POST /api/decide — TẮT: tiền > ngưỡng + giá > ngưỡng => breached
+  r = await fetchIt(
+    new Request(BASE + "/api/decide", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        settings: { maxSpend: 10000, maxPrice: 12000, maxCpm: 40000, maxCpc: 800 },
+        pause: [
+          { id: "A", maxSpend: 10000, maxPrice: 12000, spend: 20000, price: 15000, resultCount: 1, cpm: 1000, cpcNum: 0 },
+          { id: "B", maxSpend: 10000, maxPrice: 12000, spend: 5000, price: 15000, resultCount: 1, cpm: 1000, cpcNum: 0 },
+          { id: "C", maxSpend: 10000, maxPrice: 12000, spend: 20000, price: 5000, resultCount: 1, cpm: 1000, cpcNum: 0 },
+          { id: "D", maxSpend: 10000, maxPrice: 12000, spend: 20000, price: 15000, resultCount: 0, cpm: 1000, cpcNum: 0 },
+        ],
+      }),
+    }),
+  );
+  j = await r.json();
+  ok(r.status === 200 && j.ok === true, "POST /api/decide -> ok", JSON.stringify(j));
+  ok(j.pause.A.breached === true, "A: vuot tien + vuot gia -> TAT");
+  ok(j.pause.B.breached === false, "B: chi vuot gia -> KHONG TAT");
+  ok(j.pause.C.breached === false, "C: chi vuot tien -> KHONG TAT");
+  ok(j.pause.D.breached === true, "D: 0 ket qua (gia vo han) + vuot tien -> TAT");
+
+  // 27.3 Kết hợp CPM → thêm điều kiện CPM
+  r = await fetchIt(
+    new Request(BASE + "/api/decide", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        settings: { maxSpend: 10000, maxPrice: 12000, maxCpm: 40000, maxCpc: 800, useCpm: true },
+        pause: [
+          { id: "E", maxSpend: 10000, maxPrice: 12000, maxCpm: 40000, spend: 20000, price: 15000, resultCount: 1, cpm: 1000, cpcNum: 0 },
+        ],
+      }),
+    }),
+  );
+  j = await r.json();
+  ok(j.pause.E.breached === false, "E: co CPM hop le -> KHONG TAT (du vuot tien+gia)");
+
+  // 27.4 Kết hợp CPC → thêm điều kiện CPC
+  r = await fetchIt(
+    new Request(BASE + "/api/decide", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        settings: { maxSpend: 10000, maxPrice: 12000, maxCpm: 40000, maxCpc: 800, useCpcCombo: true },
+        pause: [
+          { id: "F", maxSpend: 10000, maxPrice: 12000, maxCpc: 800, spend: 20000, price: 15000, resultCount: 1, cpm: 1000, cpcNum: 5000 },
+          { id: "G", maxSpend: 10000, maxPrice: 12000, maxCpc: 800, spend: 20000, price: 15000, resultCount: 1, cpm: 1000, cpcNum: 500 },
+        ],
+      }),
+    }),
+  );
+  j = await r.json();
+  ok(j.pause.F.breached === true, "F: CPC vuot nguong (5000 > 800) -> TAT");
+  ok(j.pause.G.breached === false, "G: CPC trong nguong (500 <= 800) -> KHONG TAT");
+
+  // 27.5 BẬT LẠI: có KQ mới giá <= nguong => bật lại
+  r = await fetchIt(
+    new Request(BASE + "/api/decide", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        settings: { maxSpend: 10000, maxPrice: 12000, maxCpm: 40000, maxCpc: 800 },
+        resume: [
+          { id: "H", maxSpend: 10000, maxPrice: 12000, maxCpc: 800, newResults: 5, newPrice: 10000, spend: 20000, sharedMaxSpend: 0, cpcNum: 100 },
+          { id: "I", maxSpend: 10000, maxPrice: 12000, maxCpc: 800, newResults: 0, newPrice: 0, spend: 20000, sharedMaxSpend: 0, cpcNum: 100 },
+        ],
+      }),
+    }),
+  );
+  j = await r.json();
+  ok(j.resume.H.canResume === true, "H: co KQ moi + gia trong nguong -> BAT LAI");
+  ok(j.resume.H.newMaxSpend === 10000 + 12000 * 5, "H: nguong tieu moi = 10000 + 12000*5", String(j.resume.H.newMaxSpend));
+  ok(j.resume.I.canResume === false, "I: khong co KQ moi, van vuot nguong -> KHONG BAT LAI");
+
+  // 27.6 NÂNG NGƯỠNG: maxSpend moi = cur + price * diff
+  r = await fetchIt(
+    new Request(BASE + "/api/decide", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        settings: {},
+        raise: [{ id: "J", currentMaxSpend: 5000, currentMaxPrice: 1000, diff: 3 }],
+      }),
+    }),
+  );
+  j = await r.json();
+  ok(j.raise.J.newMaxSpend === 8000, "J: nang nguong 5000 + 1000*3 = 8000", String(j.raise.J.newMaxSpend));
+
+  // 27.7 Admin ghi đè bảng luật → client nhận được override
+  r = await fetchIt(
+    new Request(BASE + "/admin/api/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie3 },
+      body: JSON.stringify({ maxSpend: 55555, maxPrice: 66666 }),
+    }),
+  );
+  j = await r.json();
+  ok(r.status === 200 && j.ok === true, "Admin POST /admin/api/rules -> ghi bang luat", JSON.stringify(j));
+
+  r = await fetchIt(new Request(BASE + "/api/rules"));
+  j = await r.json();
+  ok(j.rules.maxSpend === 55555 && j.rules.maxPrice === 66666, "GET /api/rules -> nhan gia tri server ghi", JSON.stringify(j));
+
+  // 27.8 Server override có hiệu lực trong /api/decide
+  r = await fetchIt(
+    new Request(BASE + "/api/decide", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        settings: { maxSpend: 10000, maxPrice: 12000 },
+        pause: [{ id: "K", maxSpend: 10000, maxPrice: 12000, spend: 30000, price: 15000, resultCount: 1, cpm: 1000, cpcNum: 0 }],
+      }),
+    }),
+  );
+  j = await r.json();
+  ok(j.settings.maxSpend === 55555, "Server ghi de nguong tieu trong settings", JSON.stringify(j.settings));
+  ok(j.pause.K.breached === false, "Dung nguong server (55555) -> khong TAT nhom chi tieu 30000", JSON.stringify(j.pause.K));
+
+  // 27.9 Xoá bảng luật → quay về mặc định
+  r = await fetchIt(
+    new Request(BASE + "/admin/api/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie3 },
+      body: JSON.stringify({ maxSpend: null, maxPrice: null }),
+    }),
+  );
+  ok(r.status === 400, "Ghi de gia tri khong hop le -> 400", "status=" + r.status);
+
+  // 27.10 /api/decide tu choi khi key khong hop le
+  r = await fetchIt(
+    new Request(BASE + "/api/decide", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "TL_BOGUS-KEY", deviceId: "DEV1", settings: {}, pause: [] }),
+    }),
+  );
+  j = await r.json();
+  ok(r.status === 403 && j.ok === false && j.code === "invalid", "Key khong hop le -> 403 khi goi /api/decide", JSON.stringify(j));
+
+  // 27.11 He so nang nguong (raiseMultiplier) + tran 1 ngay (raiseMaxPerDay)
+  await fetchIt(
+    new Request(BASE + "/admin/api/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie3 },
+      body: JSON.stringify({ raiseMultiplier: 2, raiseMaxPerDay: 5000 }),
+    }),
+  );
+  r = await fetchIt(
+    new Request(BASE + "/api/decide", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        settings: {},
+        raise: [
+          { id: "L", currentMaxSpend: 0, currentMaxPrice: 1000, diff: 3 },
+          { id: "M", currentMaxSpend: 1000, currentMaxPrice: 1000, diff: 10 },
+        ],
+      }),
+    }),
+  );
+  j = await r.json();
+  ok(j.raise.L.newMaxSpend === 5000, "L: x2 (6000) bi chan boi tran 5000/ngay -> 5000", String(j.raise.L.newMaxSpend));
+  ok(j.raise.M.newMaxSpend === 6000, "M: tran 5000/ngay -> 1000 + 5000 = 6000", String(j.raise.M.newMaxSpend));
+
+  // 27.12 Tat nang nguong tu xa (raiseEnabled=false)
+  await fetchIt(
+    new Request(BASE + "/admin/api/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie3 },
+      body: JSON.stringify({ raiseEnabled: false }),
+    }),
+  );
+  r = await fetchIt(new Request(BASE + "/api/rules"));
+  j = await r.json();
+  ok(j.rules.raiseEnabled === false, "GET /api/rules -> raiseEnabled=false nhan duoc", JSON.stringify(j));
+
   console.log("\n=========================================");
   console.log("KET QUA: " + pass + " PASS / " + fail + " FAIL");
   console.log("=========================================\n");

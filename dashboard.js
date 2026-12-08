@@ -2186,75 +2186,73 @@ document.addEventListener("DOMContentLoaded", async () => {
         .filter((id) => id !== "act_");
     }
     // 1. Hàm gửi tin nhắn về Telegram
-    //    → Dùng cấu hình của người dùng (TelegramConfig), fallback bot mặc định
+    //    → Dùng cấu hình của người dùng (TelegramConfig).
+    //      KHÔNG còn hardcode bot token trong source: token mặc định của
+    //      admin nằm trong Worker Secret, client gọi proxy /telegram/send.
     async function sendTelegramAlert(message) {
       if (window.TelegramConfig?.sendMessage) {
         return await window.TelegramConfig.sendMessage(message);
       }
 
-      // Fallback: dùng bot mặc định nếu module chưa nạp được
-      const BOT_TOKEN = "8709933422:AAGz6LiC_DP46zjia5JLD95jNNB7Tcjx6wk";
-      const url = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
-
-      // Lấy CHAT ID từ cấu hình người dùng (không có mặc định)
-      let ADMIN_CHAT_ID = [];
+      // Fallback: dùng proxy trên Worker (không chứa token trong code)
+      console.warn(
+        "[Telegram] Chưa nạp được TelegramConfig → dùng proxy Worker.",
+      );
+      const chatIds = [];
       try {
         const res = await chrome.storage.local.get(["ccTeleChatId"]);
-        ADMIN_CHAT_ID = (res?.ccTeleChatId || "")
-          .split(/[\s,;]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
+        chatIds.push(
+          ...(res?.ccTeleChatId || "")
+            .split(/[\s,;]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        );
       } catch (e) {}
 
-      if (!ADMIN_CHAT_ID.length) {
+      if (!chatIds.length) {
         console.warn(
           "[Telegram] Chưa có TELEGRAM_CHAT_ID → bỏ qua gửi tin nhắn.",
         );
         return { ok: false, sent: 0, total: 0 };
       }
 
-      // Lặp qua từng ID admin để gửi tin nhắn
-      let sent = 0;
-      let lastError = "";
-      for (const chatId of ADMIN_CHAT_ID) {
-        try {
-          const response = await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              chat_id: chatId,
-              text: message,
-              parse_mode: "HTML", // Cho phép dùng thẻ HTML cơ bản như <b>, <i>
-            }),
-          });
-
-          if (!response.ok) {
-            let detail = "";
-            try {
-              const data = await response.clone().json();
-              detail = data && data.description ? data.description : "";
-            } catch (e) {}
-            lastError = `HTTP ${response.status}${detail ? ": " + detail : ""}`;
-            console.error(
-              `❌ Lỗi gửi tin nhắn đến ID ${chatId}:`,
-              response.statusText,
-              detail,
-            );
-          } else {
-            sent++;
-            console.log(`✅ Đã gửi cảnh báo thành công tới ID ${chatId}`);
-          }
-        } catch (error) {
-          lastError = error?.message || String(error);
-          console.error("❌ Lỗi kết nối API Telegram:", error);
+      try {
+        const Core = window.LicenseCore;
+        const base = Core?.getServerUrl
+          ? await Core.getServerUrl()
+          : "";
+        if (!base) throw new Error("Chua cau hinh server");
+        const response = await fetch(base + "/telegram/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chatIds: chatIds,
+            text: message,
+            parseMode: "HTML",
+          }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (data.ok) {
+          console.log(`✅ Đã gửi cảnh báo thành công (${data.sent}/${data.total})`);
+          return { ok: true, sent: data.sent, total: data.total, error: "" };
         }
+        console.error("❌ Lỗi gửi tin nhắn:", data.error || response.status);
+        return {
+          ok: false,
+          sent: 0,
+          total: chatIds.length,
+          error: data.error || "",
+        };
+      } catch (error) {
+        const lastError = error?.message || String(error);
+        console.error("❌ Lỗi kết nối API Telegram:", error);
+        return {
+          ok: false,
+          sent: 0,
+          total: chatIds.length,
+          error: lastError,
+        };
       }
-      return {
-        ok: sent > 0,
-        sent,
-        total: ADMIN_CHAT_ID.length,
-        error: sent > 0 ? "" : lastError,
-      };
     }
 
     // ✅ Xuất ra window để các module khác (care_camp.js…) gọi được
@@ -4502,7 +4500,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       if (cfg.isDefault) {
         envInfo.style.display = "block";
-        if (botEl) botEl.textContent = "✅ có (bot mặc định)";
+        if (botEl)
+          botEl.textContent = "✅ có (bot mặc định của admin — qua server)";
       } else {
         envInfo.style.display = "block";
         if (botEl) botEl.textContent = "✅ có (bot của bạn)";
@@ -4548,7 +4547,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         renderEnvInfo(cfg);
         showMsg(
           cfg.isDefault
-            ? "✅ Đã lưu! Đang dùng bot mặc định @syncOrdersBOT_bot với chat ID của bạn."
+            ? "✅ Đã lưu! Đang dùng bot mặc định @syncOrdersBOT_bot (token nằm trên server) với chat ID của bạn."
             : "✅ Đã lưu cấu hình Telegram của bạn!",
           "ok",
         );

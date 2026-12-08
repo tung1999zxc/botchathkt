@@ -14,10 +14,13 @@
  *   EXT_ORIGIN      (Variable) chrome-extension://<EXTENSION_ID>
  *   ADMIN_PASSWORD  (Secret)   Mat khau trang quan tri key
  *   LICENSE_KV      (Binding)  KV Namespace ten "LICENSE_KV"
+ *   TELEGRAM_BOT_TOKEN (Secret) Bot token Telegram mac dinh (KHONG bao gio
+ *                       dua vao extension/ma nguon - chi nam tren Worker)
  *
  * BAO MAT
  *   - Key duoc luoi bang SHA-256, DB lo -> khong khoi phuc duoc key.
  *   - ADMIN_PASSWORD luu o dang Secret (KHONG dat trong code).
+ *   - TELEGRAM_BOT_TOKEN luu o dang Secret -> client KHONG the bi lo token.
  *   - Rate limit theo IP chong brute-force key.
  * ========================================================================= */
 
@@ -799,6 +802,508 @@ async function licenseKeyId() {
 }
 
 /* =========================================================================
+ * TELEGRAM PROXY - Chuyen Bot Token sang Worker (khong con trong extension)
+ * -------------------------------------------------------------------------
+ * Client (extension) KHONG con giu bot token trong source. Khi can gui tin /
+ * doc tin, client goi API cua Worker, Worker goi Telegram bang Secret
+ * "TELEGRAM_BOT_TOKEN".
+ *
+ *   POST /telegram/send       { chatIds:[], text, parseMode, silent }
+ *   POST /telegram/getUpdates { offset }
+ *   GET  /telegram/config    -> { ok, hasBot }
+ *
+ * ⚠️ Bot token cua NGUOI DUNG (nguoi dung tu nhap trong dashboard) van duoc
+ *    gui truc tiep tu client den api.telegram.org - token do thuoc ve ho,
+ *    khong phai cua admin, va khong duoc Worker giu.
+ * ========================================================================= */
+
+/** Lay bot token mac dinh tu Secret (null neu chua cau hinh). */
+function getTelegramBotToken(env) {
+  const t = env.TELEGRAM_BOT_TOKEN;
+  return t && String(t).trim() ? String(t).trim() : null;
+}
+
+/** Bot token ma nguoi dung tu nhap -> client gui truc tiep, Worker khong can. */
+async function getUserTelegramToken(env, body) {
+  const t = body && body.botToken ? String(body.botToken).trim() : "";
+  if (!t) return null;
+  // Chi chap nhan dinh dang bot token hop le -> tranh bi dung lam proxy chung
+  if (!/^\d{5,20}:[A-Za-z0-9_-]{30,}$/.test(t)) return null;
+  return t;
+}
+
+function stripHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/b>/gi, "")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+async function telegramFetch(token, method, payload) {
+  const url = `https://api.telegram.org/bot${token}/${method}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (e) {
+    data = null;
+  }
+  return { ok: res.ok, status: res.status, data: data || {} };
+}
+
+async function handleTelegramSend(request, env, origin) {
+  const ip = clientIp(request);
+  if (!checkRateLimit("tg_send:" + ip, 120, 10 * 60 * 1000)) {
+    return jsonResponse(
+      { ok: false, error: "Qua nhieu lan gui. Thu lai sau." },
+      429,
+      origin,
+    );
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "Du lieu khong hop le" }, 400, origin);
+  }
+
+  const text = String(body.text == null ? "" : body.text);
+  const chatIds = Array.isArray(body.chatIds)
+    ? body.chatIds.map((c) => String(c).trim()).filter(Boolean)
+    : [];
+  if (!text) {
+    return jsonResponse({ ok: false, error: "Thieu noi dung tin nhan" }, 400, origin);
+  }
+  if (!chatIds.length) {
+    return jsonResponse(
+      { ok: false, error: "Chua cau hinh TELEGRAM_CHAT_ID", missingChatId: true },
+      400,
+      origin,
+    );
+  }
+
+  const parseMode = body.parseMode === undefined ? "HTML" : body.parseMode;
+  const silent = !!body.silent;
+
+  // Token cua nguoi dung -> Worker khong can giu, van gui qua Worker de
+  // don gian hoa client (nhung token do thuoc ve nguoi dung).
+  const token =
+    (await getUserTelegramToken(env, body)) || getTelegramBotToken(env);
+  if (!token) {
+    return jsonResponse(
+      {
+        ok: false,
+        error:
+          "Chua cau hinh TELEGRAM_BOT_TOKEN tren server. Vui long lien he admin.",
+        code: "not_configured",
+      },
+      500,
+      origin,
+    );
+  }
+
+  let sent = 0;
+  let lastError = "";
+  for (const chatId of chatIds) {
+    let r = await telegramFetch(token, "sendMessage", {
+      chat_id: chatId,
+      text: text,
+      parse_mode: parseMode || undefined,
+      disable_notification: silent,
+    });
+    // Telegram bao loi parse -> thu lai KHONG dung parse_mode
+    if (!r.ok && parseMode) {
+      const detail = String(r.data?.description || "");
+      if (/parse|entities/i.test(detail)) {
+        r = await telegramFetch(token, "sendMessage", {
+          chat_id: chatId,
+          text: stripHtml(text),
+          disable_notification: silent,
+        });
+      }
+    }
+    if (r.ok && r.data?.ok !== false) {
+      sent++;
+    } else {
+      lastError =
+        "HTTP " + r.status + (r.data?.description ? ": " + r.data.description : "");
+    }
+  }
+
+  return jsonResponse(
+    {
+      ok: sent > 0,
+      sent,
+      total: chatIds.length,
+      error: sent > 0 ? "" : lastError,
+    },
+    200,
+    origin,
+  );
+}
+
+async function handleTelegramGetUpdates(request, env, origin) {
+  const ip = clientIp(request);
+  if (!checkRateLimit("tg_upd:" + ip, 240, 10 * 60 * 1000)) {
+    return jsonResponse({ ok: false, error: "Qua nhieu lan poll" }, 429, origin);
+  }
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch (e) {
+    body = {};
+  }
+
+  const offset = Number(body.offset || 0) || 0;
+  const token =
+    (await getUserTelegramToken(env, body)) || getTelegramBotToken(env);
+  if (!token) {
+    return jsonResponse(
+      {
+        ok: false,
+        error:
+          "Chua cau hinh TELEGRAM_BOT_TOKEN tren server. Vui long lien he admin.",
+        code: "not_configured",
+      },
+      500,
+      origin,
+    );
+  }
+
+  try {
+    const res = await fetch(
+      `https://api.telegram.org/bot${token}/getUpdates?offset=${offset}`,
+    );
+    const data = await res.json();
+    return jsonResponse(
+      { ok: !!data.ok, result: data.result || [], raw: data },
+      200,
+      origin,
+    );
+  } catch (e) {
+    return jsonResponse(
+      { ok: false, error: e?.message || "Loi ket noi Telegram" },
+      502,
+      origin,
+    );
+  }
+}
+
+/**
+ * Route cac endpoint Telegram.
+ * @returns {Promise<Response|null>} null = khong phai route Telegram
+ */
+async function routeTelegram(request, env, url, origin) {
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+
+  if (path === "/telegram/config" && request.method === "GET") {
+    return jsonResponse(
+      { ok: true, hasBot: !!getTelegramBotToken(env) },
+      200,
+      origin,
+    );
+  }
+
+  if (path === "/telegram/send" && request.method === "POST") {
+    return handleTelegramSend(request, env, origin);
+  }
+
+  if (path === "/telegram/getUpdates" && request.method === "POST") {
+    return handleTelegramGetUpdates(request, env, origin);
+  }
+
+  return null;
+}
+
+/* =========================================================================
+ * BO QUY TAC QUYET DINH (DECISION ENGINE) — LOGIC COT LUI NAM O SERVER
+ * -------------------------------------------------------------------------
+ * Muc tieu: client (camp_core.js / care_camp.js) chi con phan UI + goi API.
+ * Server giu bang luat quyet dinh:
+ *   - TAT nhom khi vuot nguong (tien + gia [+ CPM] [+ CPC])
+ *   - BAT LAI nhom da tat (theo KQ moi / tong chi tieu)
+ *   - NANG nguong tieu theo so KQ moi
+ *
+ * Bang luat co the chinh tu xa qua KV:
+ *   - "rules:default"       → ap dung cho moi plan
+ *   - "rules:plan:<plan>"   → ghi de cho 1 plan (uu tien cao hon)
+ *   - Admin API: GET/POST /admin/api/rules
+ *
+ * ⚠️ Client VAN co fallback cuc bo (net roi) — nhung khi Worker reachable
+ *    thi quyet dinh cua SERVER la chuan.
+ * ========================================================================= */
+
+const RULE_NUM_FIELDS = [
+  "maxSpend",
+  "maxPrice",
+  "maxCpm",
+  "maxCpc",
+  // Chính sách NÂNG NGƯỠNG (BƯỚC 4) — server kiểm soát việc nâng:
+  //   raiseMultiplier : hệ số nhân (1 = giữ nguyên hành vi cũ)
+  //   raiseMaxPerDay  : trần tổng mức nâng trong 1 ngày (0 = không giới hạn)
+  "raiseMultiplier",
+  "raiseMaxPerDay",
+];
+const RULE_BOOL_FIELDS = [
+  "useCpl",
+  "useCpc",
+  "useCpcCombo",
+  "useCpm",
+  // Cho phép nâng ngưỡng hay không (admin có thể tắt từ xa)
+  "raiseEnabled",
+];
+
+function numOr(v, fb) {
+  const n = parseFloat(v);
+  return Number.isFinite(n) ? n : fb;
+}
+
+/** Doc gia tri override hop le tu KV (rules:default + rules:plan:<plan>). */
+async function getRuleOverrides(env, plan) {
+  const raw = {};
+  const base = await kvGet(env, "rules:default");
+  if (base && typeof base === "object") Object.assign(raw, base);
+  if (plan) {
+    const p = await kvGet(env, "rules:plan:" + String(plan));
+    if (p && typeof p === "object") Object.assign(raw, p);
+  }
+  const clean = {};
+  for (const f of RULE_NUM_FIELDS) {
+    if (raw[f] !== undefined && Number.isFinite(parseFloat(raw[f]))) {
+      clean[f] = parseFloat(raw[f]);
+    }
+  }
+  for (const f of RULE_BOOL_FIELDS) {
+    if (typeof raw[f] === "boolean") clean[f] = raw[f];
+  }
+  return clean;
+}
+
+/**
+ * QUY TAC TAT NHOM — giong het logic client (fallback cuc bo).
+ *
+ * @param {object} item - du lieu 1 nhom
+ * @param {object} s   - nguong + co che do
+ * @param {object} overridden - danh sach truong bi SERVER ghi de (uu tien cao
+ *                              nhat) → khi do, nguong chung cua server la chuan,
+ *                              bo qua nguong rieng cua nhom.
+ */
+function evalPauseDecision(item, s, overridden) {
+  const ov = overridden || {};
+  const pick = (field, itemVal, globalVal, fb) =>
+    ov[field]
+      ? numOr(globalVal, fb)
+      : numOr(itemVal, numOr(globalVal, fb));
+
+  const maxSpend = pick("maxSpend", item.maxSpend, s.maxSpend, 10000);
+  const maxPrice = pick("maxPrice", item.maxPrice, s.maxPrice, 12000);
+  const maxCpm = pick("maxCpm", item.maxCpm, s.maxCpm, 40000);
+  const maxCpc = pick("maxCpc", item.maxCpc, s.maxCpc, 800);
+  const spend = numOr(item.spend, 0);
+  const price = numOr(item.price, 0);
+  const cpm = numOr(item.cpm, 0);
+  const cpcNum = numOr(item.cpcNum, 0);
+  const rc = item.resultCount;
+
+  const priceBreached = rc === 0 || price > maxPrice;
+  const spendOver = spend > maxSpend;
+  // CPM chi la dieu kien khi bat che do "Ket hop CPM"
+  const cpmOk = !s.useCpm || cpm > maxCpm;
+  // CPC: 0 click = vo han => xem nhu vuot nguong; nguoc lai CPC > nguong
+  // cung la "vuot nguong" (dung sau cung logic voi client).
+  const cpcOk = cpcNum === 0 || cpcNum > maxCpc;
+  const breached =
+    spendOver && priceBreached && cpmOk && (s.useCpcCombo ? cpcOk : true);
+  return { breached, cpmOk, cpcOk, spendOver, priceBreached };
+}
+
+/**
+ * QUY TAC BAT LAI NHOM.
+ */
+function evalResumeDecision(item, s, overridden) {
+  const ov = overridden || {};
+  const pick = (field, itemVal, globalVal, fb) =>
+    ov[field]
+      ? numOr(globalVal, fb)
+      : numOr(itemVal, numOr(globalVal, fb));
+
+  const maxSpend = pick("maxSpend", item.maxSpend, s.maxSpend, 10000);
+  const maxPrice = pick("maxPrice", item.maxPrice, s.maxPrice, 12000);
+  const maxCpc = pick("maxCpc", item.maxCpc, s.maxCpc, 800);
+  const newResults = numOr(item.newResults, 0);
+  const newPrice = numOr(item.newPrice, 0);
+  const spend = numOr(item.spend, 0);
+  const sharedMaxSpend = numOr(item.sharedMaxSpend, 0);
+  const cpcNum = numOr(item.cpcNum, 0);
+
+  const newMaxSpend = Math.max(
+    maxSpend + maxPrice * newResults,
+    sharedMaxSpend || 0,
+  );
+  const priceOk = newResults > 0 && newPrice <= maxPrice;
+  const spendOk = spend <= newMaxSpend;
+
+  let canResume;
+  if (s.useCpcCombo) {
+    const cpcOk = cpcNum > 0 && cpcNum <= maxCpc;
+    canResume = cpcOk && priceOk && spendOk;
+  } else {
+    canResume = priceOk || spendOk;
+  }
+  return { canResume, newMaxSpend, priceOk, spendOk };
+}
+
+/** QUY TAC NANG NGUONG TIEU: maxSpend moi = maxSpend cu + maxPrice * KQ moi. */
+function evalRaiseDecision(item, s) {
+  const cur = numOr(item.currentMaxSpend, 0);
+  const price = numOr(item.currentMaxPrice, 0);
+  const diff = numOr(item.diff, 0);
+  // He so nang (mac dinh 1 = giong het hanh vi cu)
+  const mult = s && s.raiseMultiplier !== undefined
+    ? numOr(s.raiseMultiplier, 1)
+    : 1;
+  let newMaxSpend = cur + price * diff * mult;
+  // Tran nang trong 1 ngay (neu server cau hinh)
+  if (s && numOr(s.raiseMaxPerDay, 0) > 0) {
+    const cap = numOr(s.raiseMaxPerDay, 0);
+    const added = newMaxSpend - cur;
+    if (added > cap) newMaxSpend = cur + cap;
+  }
+  return { newMaxSpend: newMaxSpend, diff: diff };
+}
+
+/** GET /api/rules?plan=xxx → tra ve phan override (co the rong). */
+async function handleApiRules(request, env, url, origin) {
+  const plan = url.searchParams.get("plan") || "";
+  const rules = await getRuleOverrides(env, plan);
+  return jsonResponse(
+    { ok: true, rules: rules, plan: plan || null, serverTime: Date.now() },
+    200,
+    origin,
+  );
+}
+
+/**
+ * POST /api/decide — tra ve quyet dinh cho ca 3 loai su kien:
+ *   pause  : danh sach nhom can xet vuot nguong
+ *   resume : danh sach nhom da tat can xet bat lai
+ *   raise  : danh sach nhom can nang nguong
+ */
+async function handleApiDecide(request, env, origin) {
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, code: "bad_request" }, 400, origin);
+  }
+  if (!body || typeof body !== "object") {
+    return jsonResponse({ ok: false, code: "bad_request" }, 400, origin);
+  }
+
+  // Xac thuc license (neu client gui key) — chong lam dung API.
+  let plan = "";
+  if (body.key) {
+    const check = await validateKey(
+      env,
+      normKey(body.key),
+      normalizeDevice(body.deviceId),
+    );
+    if (!check.ok) {
+      return jsonResponse(
+        { ok: false, code: check.code, message: check.message },
+        403,
+        origin,
+      );
+    }
+    plan = (check.record && check.record.plan) || "";
+  }
+
+  // Server la chuan: ap override cua server len tren settings client gui len.
+  const clientSettings =
+    body.settings && typeof body.settings === "object" ? body.settings : {};
+  const overrides = await getRuleOverrides(env, plan);
+  const settings = Object.assign({}, clientSettings, overrides);
+
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  // Khi server ghi de nguong → nguong CHUNG cua server la chuan (bo qua
+  // nguong rieng cua tung nhom). Chi cac truong THUC SU bi server ghi de moi
+  // tinh la "overridden" (khong phai moi truong client gui len).
+  const overridden = {};
+  for (const f of Object.keys(overrides)) overridden[f] = true;
+
+  const pauseOut = {};
+  for (const item of arr(body.pause)) {
+    const id = String(item && item.id != null ? item.id : "");
+    if (!id) continue;
+    const d = evalPauseDecision(item, settings, overridden);
+    pauseOut[id] = {
+      breached: d.breached,
+      cpmOk: d.cpmOk,
+      cpcOk: d.cpcOk,
+      spendOver: d.spendOver,
+      priceBreached: d.priceBreached,
+    };
+  }
+
+  const resumeOut = {};
+  for (const item of arr(body.resume)) {
+    const id = String(item && item.id != null ? item.id : "");
+    if (!id) continue;
+    const d = evalResumeDecision(item, settings, overridden);
+    resumeOut[id] = {
+      canResume: d.canResume,
+      newMaxSpend: d.newMaxSpend,
+      priceOk: d.priceOk,
+      spendOk: d.spendOk,
+    };
+  }
+
+  const raiseOut = {};
+  for (const item of arr(body.raise)) {
+    const id = String(item && item.id != null ? item.id : "");
+    if (!id) continue;
+    const d = evalRaiseDecision(item, settings);
+    raiseOut[id] = { newMaxSpend: d.newMaxSpend, diff: d.diff };
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      source: "server",
+      settings: settings,
+      pause: pauseOut,
+      resume: resumeOut,
+      raise: raiseOut,
+      serverTime: Date.now(),
+    },
+    200,
+    origin,
+  );
+}
+
+/** Route cac endpoint cua bo quy tac quyet dinh. */
+async function routeDecision(request, env, url, origin) {
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+
+  if (path === "/api/rules" && request.method === "GET") {
+    return handleApiRules(request, env, url, origin);
+  }
+  if (path === "/api/decide" && request.method === "POST") {
+    return handleApiDecide(request, env, origin);
+  }
+  return null;
+}
+
+/* =========================================================================
  * LICENSE WORKER - Phan 4: Config + Router
  * ========================================================================= */
 
@@ -1006,9 +1511,59 @@ async function handleAdminApi(request, env, path) {
     });
   }
 
-  // --- POST /admin/api/revoke ---
-  if (path === "/admin/api/revoke" && request.method === "POST") {
+  // --- GET /admin/api/rules ---
+  if (path === "/admin/api/rules" && request.method === "GET") {
+    const _u = new URL(request.url);
+    const plan = _u.searchParams.get("plan") || "";
+    const rules = await getRuleOverrides(env, plan);
+    const def = await kvGet(env, "rules:default");
+    const per = plan ? await kvGet(env, "rules:plan:" + plan) : null;
+    return jsonResponse({
+      ok: true,
+      rules: rules,
+      default: def && typeof def === "object" ? def : {},
+      plan: plan || null,
+      planRules: per && typeof per === "object" ? per : null,
+    });
+  }
+
+  // --- POST /admin/api/rules --- (ghi de bang luat)
+  if (path === "/admin/api/rules" && request.method === "POST") {
     let body;
+    try {
+      body = await request.json();
+    } catch (e) {
+      return jsonResponse({ ok: false, message: "Du lieu khong hop le" }, 400);
+    }
+    const plan = String(body.plan || "").trim();
+    const target = plan ? "rules:plan:" + plan : "rules:default";
+    const patch = {};
+    for (const f of RULE_NUM_FIELDS) {
+      if (body[f] !== undefined && body[f] !== null && body[f] !== "") {
+        const n = parseFloat(body[f]);
+        if (!Number.isFinite(n) || n < 0) {
+          return jsonResponse(
+            { ok: false, message: "Gia tri khong hop le cho " + f },
+            400,
+          );
+        }
+        patch[f] = n;
+      }
+    }
+    for (const f of RULE_BOOL_FIELDS) {
+      if (typeof body[f] === "boolean") patch[f] = body[f];
+    }
+    if (!Object.keys(patch).length) {
+      return jsonResponse({ ok: false, message: "Khong co truong nao de cap nhat" }, 400);
+    }
+    const cur = (await kvGet(env, target)) || {};
+    const merged = Object.assign({}, cur, patch);
+    await kvPut(env, target, merged);
+    return jsonResponse({ ok: true, target: target, rules: merged });
+  }
+
+  // --- POST /admin/api/revoke ---
+  if (path === "/admin/api/revoke" && request.method === "POST") {    let body;
     try {
       body = await request.json();
     } catch (e) {
@@ -1527,6 +2082,14 @@ async function handle(request, env) {
   const licRes = await routeLicense(request, env, url, origin);
   if (licRes) return licRes;
 
+  // ===== TELEGRAM PROXY (bot token nam tren Worker, khong lo trong client) =====
+  const tgRes = await routeTelegram(request, env, url, origin);
+  if (tgRes) return tgRes;
+
+  // ===== BO QUY TAC QUYET DINH (logic cot loi nam tren server) =====
+  const decRes = await routeDecision(request, env, url, origin);
+  if (decRes) return decRes;
+
   // ===== /login =====
   if (path === "/login" || path === "/") {
     if (!appId) {
@@ -1601,7 +2164,19 @@ async function handle(request, env) {
         fb_app_id: appId,
         redirect_uri: redirectUri,
         ext_origin: extOrigin,
-        endpoints: ["/login", "/callback", "/refresh"],
+        endpoints: [
+          "/login",
+          "/callback",
+          "/refresh",
+          "/license/activate",
+          "/license/verify",
+          "/license/ping",
+          "/telegram/send",
+          "/telegram/getUpdates",
+          "/api/decide",
+          "/api/rules",
+        ],
+        hasTelegramBot: !!getTelegramBotToken(env),
       },
       200,
       origin,

@@ -1675,6 +1675,37 @@
     if (typeof window.raiseThresholdForAdset !== "function") return false;
     let changed = false;
 
+    // (BƯỚC 4) Chính sách nâng ngưỡng do SERVER kiểm soát (nếu có).
+    let raiseOpts = {};
+    try {
+      const DE = window.DecisionEngine;
+      if (DE && typeof DE.getServerRules === "function") {
+        let plan = "";
+        const lic = window.LicenseCore;
+        if (lic && typeof lic.getLicense === "function") {
+          const l = await lic.getLicense();
+          plan = (l && l.plan) || "";
+        }
+        const rules = await DE.getServerRules(plan);
+        if (rules && typeof rules === "object") {
+          if (rules.raiseEnabled !== undefined) {
+            raiseOpts.raiseEnabled = !!rules.raiseEnabled;
+          }
+          if (rules.raiseMultiplier !== undefined) {
+            raiseOpts.raiseMultiplier = Number(rules.raiseMultiplier);
+          }
+          if (rules.raiseMaxPerDay !== undefined) {
+            raiseOpts.raiseMaxPerDay = Number(rules.raiseMaxPerDay);
+          }
+        }
+      }
+    } catch (e) {
+      console.warn(
+        "[CARE CAMP] Không lấy được chính sách nâng ngưỡng từ server:",
+        e?.message || e,
+      );
+    }
+
     for (const row of rows.filter((r) => !r.error)) {
       const g = state.settings;
       // (H) Dùng `raiseCount` + `raiseChannel` — trong chế độ CPL chỉ nâng
@@ -1689,6 +1720,7 @@
           maxCpm: g.maxCpm,
           maxCpc: g.maxCpc,
           channel: row.raiseChannel || "",
+          ...raiseOpts,
         },
       );
       if (res?.skipped) {
@@ -1872,14 +1904,60 @@
 
       // 1. Tắt nhóm đang giám sát vượt ngưỡng
       //    Bỏ qua nhóm thuộc chiến dịch đã tắt (không thể tắt con của chiến dịch tắt)
-      for (const row of rows.filter((r) => !r.error)) {
+      //
+      // ⚠️ BƯỚC 4: quyết định TẮT do SERVER (Worker) quyết định.
+      //    Fallback cục bộ (isBreached) nếu server lỗi → không hỏng chức năng.
+      const pauseRows = rows.filter((r) => {
+        if (r.error) return false;
         const m = state.monitored.find(
-          (x) => String(x.adsetId) === String(row.adsetId),
+          (x) => String(x.adsetId) === String(r.adsetId),
         );
-        if (!m) continue;
-        if (row.isPaused) continue; // đã tắt rồi
-        if (!row.isCampaignActive) continue; // chiến dịch đã tắt
-        if (!isBreached(row)) continue;
+        if (!m) return false;
+        if (r.isPaused) return false;
+        if (!r.isCampaignActive) return false;
+        return true;
+      });
+
+      let pauseDecisions = {};
+      if (pauseRows.length > 0) {
+        const DE = window.DecisionEngine;
+        if (DE && typeof DE.decidePause === "function") {
+          try {
+            const resDec = await DE.decidePause(
+              pauseRows.map((row) => {
+                const lim = limitsFor(row.adsetId);
+                return {
+                  id: String(row.adsetId),
+                  maxSpend: lim.maxSpend,
+                  maxPrice: lim.maxPrice,
+                  maxCpm: lim.maxCpm,
+                  maxCpc: lim.maxCpc,
+                  spend: row.spend,
+                  price: row.price,
+                  cpm: row.cpm,
+                  cpcNum: row.cpcNum,
+                  resultCount: row.resultCount,
+                };
+              }),
+              state.settings,
+            );
+            if (resDec && resDec.ok) pauseDecisions = resDec.decisions || {};
+          } catch (e) {
+            console.warn(
+              "[CARE CAMP] Lỗi hỏi server quyết định TẮT → dùng luật cục bộ:",
+              e?.message || e,
+            );
+          }
+        }
+      }
+
+      for (const row of pauseRows) {
+        const d = pauseDecisions[String(row.adsetId)];
+        if (d) {
+          if (!d.breached) continue;
+        } else if (!isBreached(row)) {
+          continue;
+        }
 
         const res = await setAdsetStatus(token, row.adsetId, "PAUSED");
         if (res.success) {
@@ -2011,10 +2089,46 @@
         // Lấy MAX với ngưỡng đang lưu ở nguồn cấu hình chung (bảng Chỉ Số cũng
         // tự nâng ngưỡng) để KHÔNG BAO GIỜ làm ngưỡng bị hạ xuống.
         const sharedMaxSpend = limitsFor(p.adsetId).maxSpend || 0;
-        const newMaxSpend = Math.max(
-          baseLim.maxSpend + baseLim.maxPrice * newResults,
-          sharedMaxSpend,
-        );
+
+        // ⚠️ BƯỚC 4: quyết định BẬT LẠI do SERVER quyết định.
+        //    Fallback cục bộ nếu server lỗi.
+        let dResume = null;
+        const DE = window.DecisionEngine;
+        if (DE && typeof DE.decideResume === "function") {
+          try {
+            const resDec = await DE.decideResume(
+              [
+                {
+                  id: String(p.adsetId),
+                  maxSpend: baseLim.maxSpend,
+                  maxPrice: baseLim.maxPrice,
+                  maxCpc: baseLim.maxCpc,
+                  newResults,
+                  newPrice:
+                    newPrice === Infinity ? Number.MAX_SAFE_INTEGER : newPrice,
+                  spend: row.spend,
+                  sharedMaxSpend,
+                  cpcNum: row.cpcNum,
+                },
+              ],
+              state.settings,
+            );
+            if (resDec && resDec.ok) dResume = resDec.decisions || {};
+          } catch (e) {
+            console.warn(
+              "[CARE CAMP] Lỗi hỏi server quyết định BẬT LẠI → dùng luật cục bộ:",
+              e?.message || e,
+            );
+          }
+        }
+
+        const d = dResume ? dResume[String(p.adsetId)] : null;
+        const newMaxSpend = d
+          ? Number(d.newMaxSpend || 0)
+          : Math.max(
+              baseLim.maxSpend + baseLim.maxPrice * newResults,
+              sharedMaxSpend,
+            );
         // (F) ĐIỀU KIỆN BẬT LẠI — KHÔNG DÙNG CPM (khớp với camp_core.js)
         //   CPM chỉ dùng để TẮT nhóm, KHÔNG dùng để BẬT LẠI:
         //   CPM tụt xuống chỉ vì ngừng chi tiêu, không có nghĩa
@@ -2022,10 +2136,15 @@
         //   - priceOk: đã có KQ mới và giá mới <= ngưỡng giá
         //   - spendOk: tổng chi tiêu <= ngưỡng tiêu MỚI (đã nâng theo KQ mới)
         //   - cpcOk  : CPC <= ngưỡng CPC (chỉ ở chế độ Kết hợp CPC)
-        const priceOk = newResults > 0 && newPrice <= baseLim.maxPrice;
-        const spendOk = row.spend <= newMaxSpend;
+        const priceOk = d
+          ? !!d.priceOk
+          : newResults > 0 && newPrice <= baseLim.maxPrice;
+        const spendOk = d ? !!d.spendOk : row.spend <= newMaxSpend;
 
-        if (state.settings.useCpcCombo) {
+        if (d) {
+          // Quyết định của server là chuẩn
+          if (!d.canResume) continue;
+        } else if (state.settings.useCpcCombo) {
           // 🔀 CHẾ ĐỘ "KẾT HỢP CPC" — CPC là điều kiện BẮT BUỘC phải hết vi phạm
           //    (0 click link → CPC = vô hạn → chưa đạt → chưa bật lại)
           const cpcOk =

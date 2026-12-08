@@ -19,6 +19,16 @@ try {
 }
 
 // ============================================================
+// 🧠 DECISION ENGINE — quyết định TẮT/BẬT/NÂNG NGƯỜNG do SERVER
+//    quyết định (Worker). Có fallback cục bộ nếu server lỗi.
+// ============================================================
+try {
+  importScripts("decision_engine.js");
+} catch (e) {
+  console.warn("[DecisionEngine] Không nạp được decision_engine.js:", e?.message);
+}
+
+// ============================================================
 // 🔐 LICENSE CORE — kiểm tra key bản quyền (dùng chung với dashboard)
 //    Nạp SAU telegram_config.js, trước camp_core.js.
 // ============================================================
@@ -29,25 +39,94 @@ try {
 }
 
 // ============================================================
-// 🔐 GATE LICENSE — chặn các tác vụ nền khi chưa kích hoạt
-//    - Kiểm tra license tối đa 1 lần / 5 phút (cache trong bộ nhớ)
-//    - Fail-open: lỗi mạng → cho chạy tiếp (không khoá người dùng)
+// 🔐 GATE LICENSE — VAN AN TOAN CUNG trong service worker
+// ------------------------------------------------------------------
+// ⚠️ TRƯỚC ĐÂY chỉ có overlay trên UI → xoá overlay là dùng được tool.
+//    Nay gate này chặn ở TẦNG BACKGROUND (nơi mọi job thật sự chạy):
+//      - Alarm quét CampCore      → không chạy
+//      - Alarm poll Inbox         → không chạy
+//      - Vòng lặp đọc Telegram    → không chạy
+//      - Message từ dashboard     → bị từ chối
+//    → Xoá overlay / sửa code UI KHÔNG giúp được gì.
+//
+// CHÍNH SÁCH FAIL:
+//    - License rõ ràng không hợp lệ (none/expired/revoked/tampered/invalid)
+//      → FAIL-CLOSED (chặn).
+//    - Lỗi mạng → LicenseCore.check() tự xử lý theo cửa sổ offline grace
+//      (6 giờ) → trả allowed=false khi hết grace. Van an toàn dùng đúng
+//      kết quả đó, KHÔNG tự ý fail-open.
+//    - Lỗi nội bộ (exception) → FAIL-CLOSED (an toàn), có log rõ ràng.
 // ============================================================
-let _licGateCache = { ok: false, at: 0 };
-const LIC_GATE_TTL = 5 * 60 * 1000;
+let _licGateCache = { ok: false, at: 0, state: "unknown" };
+// TTL ngắn để lệnh "thu hồi key" của admin có hiệu lực nhanh (~1 phút)
+const LIC_GATE_TTL = 60 * 1000;
 
+// Badge/icon khi bị chặn
+const LIC_BLOCK_BADGE = "!";
+
+async function _setBlockedBadge(isBlocked) {
+  try {
+    await chrome.action.setBadgeText({ text: isBlocked ? LIC_BLOCK_BADGE : "" });
+    if (isBlocked) {
+      await chrome.action.setBadgeBackgroundColor({ color: "#c0392b" });
+      await chrome.action.setTitle({
+        title: "Ads Manager Pro TL_ — CHƯA KÍCH HOẠT BẢN QUYỀN",
+      });
+    } else {
+      await chrome.action.setTitle({
+        title: "Mở Ads Manager Pro TL_",
+      });
+    }
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+/**
+ * Kiểm tra license cho TẤT CẢ tác vụ nền.
+ * @returns {Promise<boolean>} true = được phép chạy
+ */
 async function isLicenseValid() {
-  if (!self.LicenseCore) return true; // không nạp được thì bỏ qua (không chặn oan)
+  if (!self.LicenseCore || typeof self.LicenseCore.check !== "function") {
+    // Không nạp được module → KHÔNG cho chạy (fail-closed).
+    // Nhưng nếu module lỗi tạm thời thì sẽ chặn oan → ghi log to để dễ soi.
+    console.error(
+      "[LicenseGate] ❌ Không nạp được license_core.js → chặn mọi tác vụ nền.",
+    );
+    return false;
+  }
   const now = Date.now();
   if (now - _licGateCache.at < LIC_GATE_TTL) return _licGateCache.ok;
   try {
     const res = await self.LicenseCore.check();
-    _licGateCache = { ok: !!res.allowed, at: now };
-    return _licGateCache.ok;
+    const ok = !!res.allowed;
+    _licGateCache = { ok, at: now, state: res.state || "unknown" };
+    if (!ok) {
+      console.warn(
+        `[LicenseGate] ⛔ License không hợp lệ (state=${res.state}) → chặn tác vụ nền. ${
+          res.message || ""
+        }`,
+      );
+      await _setBlockedBadge(true);
+    } else if (_licGateCache.state !== "valid") {
+      await _setBlockedBadge(false);
+    }
+    return ok;
   } catch (e) {
-    // lỗi nội bộ → fail-open
-    return true;
+    // Lỗi nội bộ → FAIL-CLOSED (không tự ý cho qua).
+    console.error(
+      "[LicenseGate] ❌ Lỗi kiểm tra license → chặn tác vụ nền:",
+      e?.message || e,
+    );
+    _licGateCache = { ok: false, at: now, state: "error" };
+    await _setBlockedBadge(true);
+    return false;
   }
+}
+
+/** Xoá cache gate (dùng khi license vừa được kích hoạt/thu hồi). */
+function resetLicenseGate() {
+  _licGateCache = { ok: false, at: 0, state: "unknown" };
 }
 
 // ============================================================
@@ -61,6 +140,49 @@ try {
   console.warn("[CampCore] Không nạp được camp_core.js:", e?.message);
 }
 
+// ============================================================
+// 🔐 THEO DÕI THAY ĐỔI LICENSE → bật/tắt tác vụ nền ngay lập tức
+//    Khi admin thu hồi key hoặc người dùng kích hoạt key mới,
+//    storage đổi → background biết ngay và cập nhật alarm.
+// ============================================================
+function _applyLicenseState() {
+  resetLicenseGate();
+  isLicenseValid().then((ok) => {
+    if (ok) {
+      console.log("🔐 License hợp lệ → bật lại tác vụ nền.");
+      _setBlockedBadge(false);
+      try {
+        scheduleCampCoreAlarm();
+        scheduleInboxAlarm(1);
+      } catch (e) {
+        /* ignore */
+      }
+    } else {
+      console.warn("🔐 License không hợp lệ → DỪNG tác vụ nền.");
+      _setBlockedBadge(true);
+      try {
+        chrome.alarms.clear(CAMP_CORE_ALARM);
+        chrome.alarms.clear(INBOX_BG_POLL_ALARM);
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  });
+}
+
+try {
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      if (!changes.ccLicense && !changes.ccLicenseServerUrl) return;
+      console.log("🔐 License/storage thay đổi → cập nhật van an toàn.");
+      _applyLicenseState();
+    });
+  }
+} catch (e) {
+  console.warn("[LicenseGate] Không theo dõi được storage.onChanged:", e?.message);
+}
+
 // 👉 Khi click icon extension → mở dashboard
 chrome.action.onClicked.addListener(() => {
   chrome.tabs.create({ url: "dashboard.html" });
@@ -70,16 +192,22 @@ chrome.action.onClicked.addListener(() => {
 setInterval(listenTelegramReplies, 5000);
 
 async function listenTelegramReplies() {
+  // 🔐 GATE LICENSE: chưa kích hoạt → không đọc/gửi tin Telegram
+  if (!(await isLicenseValid())) {
+    return;
+  }
+
   console.log("🔥 BACKGROUND ĐANG CHẠY TELEGRAM");
 
   try {
-    // Dùng bot của người dùng (nếu có), không nhập → bot Telegram mặc định
-    const tgCfg = self.TelegramConfig
-      ? await self.TelegramConfig.getConfig()
-      : {
-          botToken: "8709933422:AAGz6LiC_DP46zjia5JLD95jNNB7Tcjx6wk",
-        };
-    const BOT_TOKEN = tgCfg.botToken;
+    // ⚠️ Token bot MẶC ĐỊNH KHÔNG còn trong code → dùng TelegramConfig:
+    //    - Người dùng có nhập token riêng → gọi thẳng api.telegram.org
+    //    - Không nhập → gọi proxy /telegram/getUpdates trên Worker
+    const TG = self.TelegramConfig;
+    if (!TG || typeof TG.getUpdates !== "function") {
+      console.warn("⚠️ Chưa nạp được TelegramConfig → bỏ qua đọc tin Telegram.");
+      return;
+    }
 
     const res = await chrome.storage.local.get([
       "teleLastUpdateId",
@@ -91,11 +219,7 @@ async function listenTelegramReplies() {
     let prepayData = res.prepayData || {};
     let processed = res.processedMsgIds || {};
 
-    const response = await fetch(
-      `https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?offset=${offset}`,
-    );
-
-    const data = await response.json();
+    const data = await TG.getUpdates(offset);
 
     console.log("📦 TELEGRAM DATA:", data);
 
@@ -414,7 +538,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   // 🔐 LICENSE: dashboard hỏi trạng thái license
   if (message?.type === "license-status") {
     if (!self.LicenseCore) {
-      sendResponse({ ok: false, allowed: true, state: "unknown" });
+      sendResponse({ ok: false, allowed: false, state: "unknown" });
       return true;
     }
     self.LicenseCore.check()
@@ -428,10 +552,59 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }),
       )
       .catch((error) =>
-        sendResponse({ ok: false, allowed: true, error: error?.message }),
+        sendResponse({ ok: false, allowed: false, error: error?.message }),
       );
     return true;
   }
+
+  // 🔐 CONTENT SCRIPT hỏi trạng thái license (van an toan tầng content script)
+  if (message?.type === "content-license-check") {
+    isLicenseValid().then((ok) =>
+      sendResponse({
+        ok: true,
+        allowed: ok,
+        state: _licGateCache.state,
+      }),
+    );
+    return true;
+  }
+
+  // 🔐 VAN AN TOAN CUNG: mọi message KHIẾN TÁC VỤ NỀN đều bị chặn khi
+  //    license không hợp lệ. Chỉ "đọc cache" (inbox-get-cache) là được
+  //    phép để UI vẫn hiển thị dữ liệu cũ.
+  const GATED_MSG = {
+    "inbox-poll-now": true,
+    "inbox-poll-force": true,
+    "inbox-token-refreshed": true,
+    "camp-core-scan": true,
+    "camp-core-alarm": true,
+  };
+  if (message?.type && GATED_MSG[message.type]) {
+    isLicenseValid().then((ok) => {
+      if (!ok) {
+        console.log(
+          `🔐 Chưa kích hoạt license → từ chối message "${message.type}"`,
+        );
+        sendResponse({
+          ok: false,
+          error: "Chưa kích hoạt bản quyền",
+          code: "license_required",
+        });
+        return;
+      }
+      // Hợp lệ → chuyển tiếp xử lý message như bình thường
+      handleBackgroundMessage(message, sendResponse);
+    });
+    return true;
+  }
+
+  return handleBackgroundMessage(message, sendResponse);
+});
+
+/**
+ * Xử lý message từ dashboard (đã đi qua van an toàn license).
+ */
+function handleBackgroundMessage(message, sendResponse) {
   if (message?.type === "inbox-poll-now") {
     // ⚠️ Nếu token đang hết hạn + đang backoff → bỏ qua, tránh dashboard
     //    spam API Meta mỗi lần refresh (bypass được backoff của alarm)
@@ -553,7 +726,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   return false;
-});
+}
 
 async function updateBadgeFromCache() {
   try {
@@ -595,6 +768,13 @@ async function inboxFetchAll(url, maxPages = 2) {
 }
 
 async function inboxBackgroundPoll() {
+  // 🔐 VAN AN TOAN CUNG (tầng sâu nhất): chặn ngay tại đây để mọi lời
+  //    gọi từ bất kỳ đường nào cũng không chạy khi license không hợp lệ.
+  if (!(await isLicenseValid())) {
+    console.log("🔐 Chưa kích hoạt license → dừng poll inbox.");
+    return;
+  }
+
   const config = await chrome.storage.local.get([
     "inboxBgToken",
     "inboxBgSelectedPageIds",
@@ -889,6 +1069,13 @@ function _trackApiCall(response, isAppLevel = false) {
 // 👉 Auto-reply + Telegram notify (chạy nền, không cần dashboard)
 // ============================================================
 async function processAutoReplyAndNotify(conversations) {
+  // 🔐 VAN AN TOAN CUNG: không auto-reply / không gửi Telegram nếu
+  //    license không hợp lệ (chặn sâu nhất — sau cả alarm, sau cả message).
+  if (!(await isLicenseValid())) {
+    console.log("🔐 Chưa kích hoạt license → dừng auto-reply/notify.");
+    return;
+  }
+
   try {
     const cfg = await chrome.storage.local.get([
       "inboxAutoReplyEnabled",
@@ -972,18 +1159,21 @@ async function processAutoReplyAndNotify(conversations) {
           `📄 Page: ${ev.pageName || ev.pageId}\n` +
           `🕒 ${new Date(ev.time).toLocaleString("vi-VN")}\n\n` +
           `📝 ${ev.text.slice(0, 500)}`;
-        for (const chatId of cfg.inboxTelegramChatIds) {
-          try {
-            await fetch(
-              `https://api.telegram.org/bot${cfg.inboxTelegramBotToken}/sendMessage`,
+        // ⚠️ Token ở đây là token RIÊNG của người dùng (họ tự nhập) →
+        //    dùng TelegramConfig để không lặp logic gửi.
+        try {
+          const TG = self.TelegramConfig;
+          if (TG && typeof TG.sendMessageWith === "function") {
+            await TG.sendMessageWith(
+              text,
               {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ chat_id: chatId, text }),
+                botToken: cfg.inboxTelegramBotToken,
+                chatIds: cfg.inboxTelegramChatIds,
               },
+              { parseMode: "" },
             );
-          } catch (e) {}
-        }
+          }
+        } catch (e) {}
       }
     }
   } catch (e) {

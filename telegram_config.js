@@ -1,11 +1,21 @@
 /* =========================================================================
  * 🔔 TELEGRAM CONFIG — Nguồn cấu hình duy nhất cho mọi thông báo Telegram
  * -------------------------------------------------------------------------
+ * ⚠️ BẢO MẬT (thay đổi 2026-12):
+ *   Bot token MẶC ĐỊNH của admin KHÔNG còn nằm trong file này.
+ *   Nó được lưu trong Cloudflare Worker Secret "TELEGRAM_BOT_TOKEN".
+ *   Khi người dùng KHÔNG nhập token riêng → extension gọi proxy
+ *   POST {SERVER}/telegram/send và Worker mới là nơi gọi Telegram.
+ *   → Người khác mở source extension ra KHÔNG thấy token admin.
+ *
+ *   Token mà NGƯỜI DÙNG tự nhập vẫn thuộc về họ → client gửi thẳng tới
+ *   api.telegram.org (không đi qua Worker, không bị Worker lưu lại).
+ *
  * Cho phép mỗi người dùng tự nhập BOT TOKEN + CHAT ID riêng.
- * Nếu KHÔNG nhập (hoặc xoá) → tự động fallback về bot Telegram mặc định.
+ * Nếu KHÔNG nhập (hoặc xoá) → tự động dùng bot mặc định qua Worker.
  *
  * Cấu hình được lưu trong chrome.storage.local:
- *    ccTeleBotToken : string  (trống = dùng bot mặc định)
+ *    ccTeleBotToken : string  (trống = dùng bot mặc định qua Worker)
  *    ccTeleChatId   : string  (trống = dùng chat ID mặc định)
  *
  * Module này được nạp ở CẢ dashboard.html VÀ background.js (importScripts)
@@ -15,13 +25,14 @@
   "use strict";
 
   // ---- Bot mặc định & chat ID ----
-  // Bot mặc định: @syncOrdersBOT_bot
-  // KHÔNG có chat ID mặc định — người dùng BẮT BUỘC tự nhập.
-  // (Trống → không gửi được tin nào, hiện cảnh báo yêu cầu nhập.)
-  const DEFAULT_BOT_TOKEN =
-    "8709933422:AAGz6LiC_DP46zjia5JLD95jNNB7Tcjx6wk";
+  // Bot mặc định (admin) — TOKEN KHÔNG CÒN Ở ĐÂY, nằm trong Worker Secret.
+  // Chỉ giữ lại username để hiển thị cho người dùng.
   const DEFAULT_BOT_USERNAME = "@syncOrdersBOT_bot";
   const DEFAULT_CHAT_IDS = [];
+
+  // Server mặc định (dùng khi LicenseCore chưa nạp được)
+  const FALLBACK_SERVER_URL =
+    "https://botchathkt.tung1999zxc.workers.dev";
 
   // Key trong chrome.storage.local
   const KEY_BOT_TOKEN = "ccTeleBotToken";
@@ -62,6 +73,30 @@
     });
   }
 
+  /* ---------------------------------------------------------------
+   * SERVER URL (dùng chung với license server → cùng 1 Worker)
+   * ------------------------------------------------------------- */
+  async function getServerBase() {
+    try {
+      const Core = global.LicenseCore;
+      if (Core && typeof Core.getServerUrl === "function") {
+        const u = await Core.getServerUrl();
+        if (u) return String(u).replace(/\/+$/, "");
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    // Fallback: đọc trực tiếp storage
+    try {
+      const res = await getStorage(["ccLicenseServerUrl", "workerUrl"]);
+      const u = (res.ccLicenseServerUrl || res.workerUrl || "").trim();
+      if (u) return u.replace(/\/+$/, "");
+    } catch (e) {
+      /* ignore */
+    }
+    return FALLBACK_SERVER_URL;
+  }
+
   /**
    * Lấy cấu hình Telegram hiện tại.
    * @returns {Promise<{botToken:string, chatIds:string[], isDefault:boolean}>}
@@ -69,16 +104,13 @@
   async function getConfig() {
     const res = await getStorage([KEY_BOT_TOKEN, KEY_CHAT_ID]);
 
-    let botToken = (res[KEY_BOT_TOKEN] || "").trim();
-    let chatId = (res[KEY_CHAT_ID] || "").trim();
+    const botToken = (res[KEY_BOT_TOKEN] || "").trim();
+    const chatId = (res[KEY_CHAT_ID] || "").trim();
 
     // Cache lại để dùng cho các lần gửi ngay sau
     cache.botToken = botToken;
     cache.chatId = chatId;
     cache.loaded = true;
-
-    // Fallback về bot mặc định khi người dùng không nhập
-    if (!botToken) botToken = DEFAULT_BOT_TOKEN;
 
     let chatIds = chatId
       ? chatId
@@ -88,18 +120,20 @@
       : DEFAULT_CHAT_IDS.slice();
 
     return {
-      botToken,
+      // ⚠️ KHÔNG trả về token mặc định (nằm trên Worker).
+      //    `botToken` chỉ có giá trị khi NGƯỜI DÙNG tự nhập.
+      botToken: botToken,
       chatIds,
-      isDefault: !((res[KEY_BOT_TOKEN] || "").trim()),
+      isDefault: !botToken,
       hasChatId: chatIds.length > 0,
-      rawBotToken: (res[KEY_BOT_TOKEN] || "").trim(),
-      rawChatId: (res[KEY_CHAT_ID] || "").trim(),
+      rawBotToken: botToken,
+      rawChatId: chatId,
     };
   }
 
-  /** Lấy cấu hình đã cache (không đọc storage) — fallback về mặc định */
+  /** Lấy cấu hình đã cache (không đọc storage) */
   function getCachedConfig() {
-    const botToken = cache.botToken || DEFAULT_BOT_TOKEN;
+    const botToken = cache.botToken || "";
     const chatIds = cache.chatId
       ? cache.chatId
           .split(/[\s,;]+/)
@@ -109,14 +143,14 @@
     return {
       botToken,
       chatIds,
-      isDefault: !cache.botToken,
+      isDefault: !botToken,
       hasChatId: chatIds.length > 0,
     };
   }
 
   /**
    * Lưu cấu hình của người dùng.
-   * Chuỗi rỗng → xoá key → dùng bot mặc định.
+   * Chuỗi rỗng → xoá key → dùng bot mặc định qua Worker.
    */
   async function saveConfig(botToken, chatId) {
     const b = (botToken || "").trim();
@@ -151,13 +185,6 @@
     return getConfig();
   }
 
-  /**
-   * Gửi 1 tin nhắn Telegram (dùng cấu hình của người dùng, fallback bot mặc định).
-   * Nếu chưa nhập CHAT ID → không gửi được, trả về lỗi rõ ràng.
-   * @param {string} message  Nội dung (hỗ trợ HTML cơ bản)
-   * @param {object} [opts]   { parseMode, silent }
-   * @returns {Promise<{ok:boolean, sent:number, total:number, error?:string}>}
-   */
   /** Bo the th the HTML (fallback khi Telegram loi parse) */
   function stripHtml(s) {
     return String(s == null ? "" : s)
@@ -232,6 +259,60 @@
     }
   }
 
+  /**
+   * Gửi tin nhắn Telegram qua Worker proxy (bot mặc định của admin).
+   * Worker giữ token → client KHÔNG cần (và KHÔNG có) token.
+   */
+  async function sendViaProxy(message, chatIds, opts) {
+    const options = opts || {};
+    const base = await getServerBase();
+    let res;
+    try {
+      res = await fetch(base + "/telegram/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chatIds: chatIds,
+          text: message,
+          parseMode: options.parseMode || "HTML",
+          silent: !!options.silent,
+        }),
+      });
+    } catch (e) {
+      return {
+        ok: false,
+        sent: 0,
+        total: chatIds.length,
+        error: "Khong ket noi duoc server: " + (e?.message || e),
+      };
+    }
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (e) {
+      data = null;
+    }
+    if (!res.ok || !data || data.ok !== true) {
+      const err =
+        (data && (data.error || data.message)) ||
+        "HTTP " + res.status;
+      console.error("[TelegramConfig] Proxy Telegram loi:", err);
+      return {
+        ok: false,
+        sent: 0,
+        total: chatIds.length,
+        error: err,
+        missingChatId: !!(data && data.missingChatId),
+      };
+    }
+    return {
+      ok: true,
+      sent: Number(data.sent || chatIds.length),
+      total: Number(data.total || chatIds.length),
+      error: "",
+    };
+  }
+
   async function sendMessage(message, opts) {
     const options = opts || {};
     const parseMode = options.parseMode || "HTML";
@@ -252,24 +333,37 @@
       };
     }
 
-    const url = `https://api.telegram.org/bot${cfg.botToken}/sendMessage`;
-
-    let sent = 0;
-    let lastError = "";
-
-    for (const chatId of cfg.chatIds) {
-      const ok = await sendToChat(url, chatId, message, parseMode, options.silent);
-      if (ok.ok) sent++;
-      else lastError = ok.error;
+    // === CÓ token riêng của người dùng → gửi thẳng api.telegram.org ===
+    if (cfg.botToken) {
+      const url = `https://api.telegram.org/bot${cfg.botToken}/sendMessage`;
+      let sent = 0;
+      let lastError = "";
+      for (const chatId of cfg.chatIds) {
+        const ok = await sendToChat(
+          url,
+          chatId,
+          message,
+          parseMode,
+          options.silent,
+        );
+        if (ok.ok) sent++;
+        else lastError = ok.error;
+      }
+      return {
+        ok: sent > 0,
+        sent,
+        total: cfg.chatIds.length,
+        error: sent > 0 ? "" : lastError,
+        isDefault: false,
+      };
     }
 
-    return {
-      ok: sent > 0,
-      sent,
-      total: cfg.chatIds.length,
-      error: sent > 0 ? "" : lastError,
-      isDefault: cfg.isDefault,
-    };
+    // === KHÔNG có token riêng → dùng bot mặc định qua Worker proxy ===
+    const res = await sendViaProxy(message, cfg.chatIds, {
+      parseMode,
+      silent: options.silent,
+    });
+    return { ...res, isDefault: true };
   }
 
   /**
@@ -282,7 +376,7 @@
   async function sendMessageWith(message, cfg) {
     const options = arguments[2] || {};
     const parseMode = options.parseMode || "HTML";
-    const botToken = (cfg?.botToken || "").trim() || DEFAULT_BOT_TOKEN;
+    const botToken = (cfg?.botToken || "").trim();
     const chatIds = Array.isArray(cfg?.chatIds) && cfg.chatIds.length
       ? cfg.chatIds
       : DEFAULT_CHAT_IDS.slice();
@@ -298,31 +392,89 @@
       };
     }
 
-    const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
-    let sent = 0;
-    let lastError = "";
-
-    for (const chatId of chatIds) {
-      const r = await sendToChat(url, chatId, message, parseMode, options.silent);
-      if (r.ok) sent++;
-      else lastError = r.error;
+    // Token do người dùng đang gõ → gửi thẳng (không qua Worker)
+    if (botToken) {
+      const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
+      let sent = 0;
+      let lastError = "";
+      for (const chatId of chatIds) {
+        const r = await sendToChat(
+          url,
+          chatId,
+          message,
+          parseMode,
+          options.silent,
+        );
+        if (r.ok) sent++;
+        else lastError = r.error;
+      }
+      return {
+        ok: sent > 0,
+        sent,
+        total: chatIds.length,
+        error: sent > 0 ? "" : lastError,
+      };
     }
 
-    return {
-      ok: sent > 0,
-      sent,
-      total: chatIds.length,
-      error: sent > 0 ? "" : lastError,
-    };
+    // Không có token → dùng bot mặc định qua Worker proxy
+    return sendViaProxy(message, chatIds, {
+      parseMode,
+      silent: options.silent,
+    });
+  }
+
+  /**
+   * Đọc tin nhắn mới từ Telegram (dùng bởi background).
+   * - Có token riêng → gọi thẳng api.telegram.org
+   * - Không có → gọi proxy /telegram/getUpdates (Worker giữ token admin)
+   */
+  async function getUpdates(offset, opts) {
+    const options = opts || {};
+    let botToken = "";
+    try {
+      const cfg = await getConfig();
+      botToken = cfg.botToken || "";
+    } catch (e) {
+      /* ignore */
+    }
+
+    if (botToken) {
+      const res = await fetch(
+        `https://api.telegram.org/bot${botToken}/getUpdates?offset=${offset}`,
+      );
+      const data = await res.json();
+      return data;
+    }
+
+    const base = await getServerBase();
+    const res = await fetch(base + "/telegram/getUpdates", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ offset: offset || 0 }),
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (e) {
+      data = null;
+    }
+    if (!res.ok || !data || data.ok !== true) {
+      console.error(
+        "[TelegramConfig] getUpdates qua Worker loi:",
+        (data && (data.error || data.message)) || res.status,
+      );
+      return { ok: false, result: [], error: (data && data.error) || "" };
+    }
+    return { ok: true, result: data.result || [] };
   }
 
   // ---- Xuất API ra global (window cho trang, self cho service worker) ----
   const api = {
-    DEFAULT_BOT_TOKEN,
     DEFAULT_BOT_USERNAME,
     DEFAULT_CHAT_IDS,
     KEY_BOT_TOKEN,
     KEY_CHAT_ID,
+    getServerBase,
     getConfig,
     getCachedConfig,
     saveConfig,
@@ -330,6 +482,7 @@
     resetBotToken,
     sendMessage,
     sendMessageWith,
+    getUpdates,
   };
 
   global.TelegramConfig = api;

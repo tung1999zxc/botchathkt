@@ -197,6 +197,20 @@
       margin-bottom: 10px;
     }
 
+    /* ===== NÚT CỤM "CHIẾN DỊCH QUÉT ĐƯỢC" =====
+       theme_3d.css đặt .btn-purple { width:100% } → nút tím chiếm hết hàng,
+       đẩy nút đỏ bị co về 0 và chữ bị overflow:hidden cắt mất. Ghi đè ở đây. */
+    #campaignBulkPauseBtn,
+    #campaignStatusRefreshBtn {
+      width: auto !important;
+      max-width: 100%;
+      padding: 5px 10px !important;
+      font-size: 11.5px !important;
+      margin-bottom: 0 !important;
+      overflow: visible;
+      flex: 0 0 auto;
+    }
+
     .table-wrapper {
       overflow: auto;
       max-height: 65vh;
@@ -699,6 +713,9 @@
       margin-top: 3px;
       display: block;
     }
+
+    /* 💰 Trần chi tiêu (spend_cap) — hiển thị cạnh tên tài khoản */
+ 
 
     .btn-nap {
       background: #e7f3ff;
@@ -2822,8 +2839,7 @@
           ⏳ Đang cào dữ liệu...
         </div>
         <div id="billingList">
-          
-        </div>
+          </div>
       </div>
     </div>
   </div>

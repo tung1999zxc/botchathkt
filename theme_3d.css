@@ -50,14 +50,13 @@
   --glow-purple: 0 0 0 1px rgba(168, 85, 247, .30), 0 10px 30px -12px rgba(168, 85, 247, .55);
 
   /* Đổ bóng 3D */
+  /* ⚡ Giảm từ 3 lớp xuống 2 lớp: bớt chi phí vẽ, gần như không đổi hình */
   --sh-3d:
-    0 20px 44px -20px rgba(0, 0, 0, .92),
-    0 6px 16px -8px rgba(0, 0, 0, .70),
-    inset 0 1px 0 rgba(255, 255, 255, .07);
+    0 18px 38px -20px rgba(0, 0, 0, .9),
+    inset 0 1px 0 rgba(255, 255, 255, .06);
   --sh-3d-hover:
-    0 30px 60px -22px rgba(0, 0, 0, .95),
-    0 10px 24px -10px rgba(0, 0, 0, .75),
-    inset 0 1px 0 rgba(255, 255, 255, .12);
+    0 26px 52px -24px rgba(0, 0, 0, .92),
+    inset 0 1px 0 rgba(255, 255, 255, .1);
   --sh-inset: inset 0 2px 6px rgba(0, 0, 0, .55), inset 0 -1px 0 rgba(255, 255, 255, .05);
 
   --radius: 16px;
@@ -173,9 +172,8 @@ body::after {
 .inbox-marketing-row,
 .cc-chip,
 .inbox-tag-picker {
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, .045), rgba(255, 255, 255, 0) 42%),
-    linear-gradient(180deg, var(--surface-2), var(--surface));
+  /* ⚡ 1 lớp gradient thay vì 2 (bỏ lớp phủ trắng mờ) */
+  background: linear-gradient(180deg, var(--surface-2), var(--surface));
   border: 1px solid var(--line) !important;
   border-radius: var(--radius) !important;
   box-shadow: var(--sh-3d) !important;
@@ -184,9 +182,7 @@ body::after {
 
 /* Những khối này vốn đã position:fixed — GIỮ NGUYÊN, chỉ đổi vỏ ngoài */
 .slide-panel {
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, .045), rgba(255, 255, 255, 0) 42%),
-    linear-gradient(180deg, var(--surface-2), var(--surface));
+  background: linear-gradient(180deg, var(--surface-2), var(--surface));
   border: 1px solid var(--line) !important;
   border-radius: var(--radius) !important;
   box-shadow: var(--sh-3d) !important;
@@ -739,15 +735,13 @@ tbody tr:hover {
 }
 
 .modal-box {
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, .06), rgba(255, 255, 255, 0) 38%),
-    linear-gradient(180deg, var(--surface-3), var(--surface-solid)) !important;
+  /* ⚡ 1 lớp gradient + 2 lớp shadow (bỏ quầng neon rộng và lớp phủ trắng) */
+  background: linear-gradient(180deg, var(--surface-3), var(--surface-solid)) !important;
   border: 1px solid var(--line-strong) !important;
   border-radius: 20px !important;
   box-shadow:
-    0 40px 90px -30px rgba(0, 0, 0, .95),
-    0 0 60px -20px rgba(103, 232, 249, .45),
-    inset 0 1px 0 rgba(255, 255, 255, .10) !important;
+    0 30px 60px -28px rgba(0, 0, 0, .95),
+    inset 0 1px 0 rgba(255, 255, 255, .08) !important;
   animation: modalPop .38s var(--ease);
 }
 
@@ -1485,9 +1479,9 @@ button[style*="background:#22c55e"] {
   color: #fff !important;
 }
 
-/* Nút "live" của inbox — chỉ giữ pulse nhẹ (gốc), bỏ liveSweep (repaint nền liên tục) */
+/* Nút "live" của inbox — glow TĨNH (bỏ pulse vô hạn để không repaint liên tục) */
 #btn-refresh-inbox[data-live="1"] {
-  animation: inbox-pulse 1.6s ease-in-out infinite;
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, .22);
 }
 
 /* Hiệu ứng khi hover dòng bảng */

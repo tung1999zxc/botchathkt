@@ -63,7 +63,9 @@ const chrome = {
         const list = Array.isArray(keys) ? keys : [keys];
         for (const k of list)
           if (store[k] !== undefined) res[k] = store[k];
-        setTimeout(() => cb(res), 0);
+        const result = new Promise((resolve) => setTimeout(() => resolve(res), 0));
+        if (typeof cb === "function") result.then(cb);
+        return result;
       },
       set(obj, cb) {
         Object.assign(store, obj);
@@ -321,6 +323,56 @@ async function main() {
     manifest.content_scripts?.[0]?.js?.includes("content_inbox.js"),
     "manifest trỏ đúng content_inbox.js",
   );
+
+  console.log("\n=== 9. SHARED SERVICE WORKER SCOPE ===");
+  const listeners = {};
+  const event = (name) => ({ addListener(fn) { (listeners[name] ||= []).push(fn); } });
+  const opened = [];
+  const workerChrome = {
+    ...chrome,
+    storage: { ...chrome.storage, onChanged: event("storage") },
+    action: { onClicked: event("click") },
+    tabs: { create(opts) { opened.push(opts.url); } },
+    runtime: {
+      ...chrome.runtime,
+      onInstalled: event("installed"),
+      onStartup: event("startup"),
+      onMessage: event("message"),
+    },
+    alarms: { onAlarm: event("alarm"), create() {}, clear() {} },
+  };
+  const workerCtx = makeCtx({ chrome: workerChrome });
+  delete workerCtx.window;
+  const importErrors = [];
+  workerCtx.importScripts = (...files) => {
+    for (const file of files) {
+      try {
+        vm.runInContext(fs.readFileSync(path.join(STAGE, file), "utf8"), workerCtx,
+          { filename: file, timeout: 3000 });
+      } catch (error) {
+        importErrors.push(file + ": " + error.message);
+        throw error;
+      }
+    }
+  };
+  try {
+    vm.runInContext(fs.readFileSync(path.join(STAGE, "background.js"), "utf8"),
+      workerCtx, { filename: "background.js", timeout: 5000 });
+    ok(importErrors.length === 0, "Worker imports all dependencies", importErrors.join("; "));
+    ok(!!workerCtx.LicenseCore && !!workerCtx.CampCore && !!workerCtx.DecisionEngine,
+      "Worker exports survive shared scope");
+    for (const click of listeners.click || []) click();
+    ok(opened.includes("dashboard.html"), "Extension icon opens dashboard");
+    ok((await workerCtx.LicenseCore.check()).allowed === false,
+      "License gate still blocks an inactive worker");
+    const decision = workerCtx.DecisionEngine.localPauseDecision(
+      { spend: 20000, resultCount: 0 }, {});
+    ok(decision.breached === true, "Decision decoder survives subsequent imports");
+    ok(workerCtx.CampCore.normalizeIds("123,456").join(",") === "act_123,act_456",
+      "CampCore decoder survives subsequent imports");
+  } catch (error) {
+    ok(false, "Shared worker starts and handles icon click", error.stack);
+  }
 
   console.log("\n=========================================");
   console.log("KET QUA: " + pass + " PASS / " + fail + " FAIL");

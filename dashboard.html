@@ -1251,23 +1251,12 @@
       font-weight: 600;
     }
 
+    /* Glow TĨNH thay cho animation vô hạn (tránh repaint liên tục) */
     #btn-refresh-inbox[data-live="1"] {
       background: #e7f5ec;
       border-color: #34c759;
       color: #1f7a3a;
-      animation: inbox-pulse 1.6s ease-in-out infinite;
-    }
-
-    @keyframes inbox-pulse {
-
-      0%,
-      100% {
-        box-shadow: 0 0 0 0 rgba(52, 199, 89, 0.45);
-      }
-
-      50% {
-        box-shadow: 0 0 0 6px rgba(52, 199, 89, 0);
-      }
+      box-shadow: 0 0 0 3px rgba(52, 199, 89, 0.22);
     }
 
     .inbox-shell {

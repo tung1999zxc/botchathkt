@@ -236,6 +236,9 @@ async function buildJsFile(name, wm) {
         stringArrayEncoding: ["base64"],
         stringArrayThreshold: 0.75,
         identifierNamesGenerator: "mangled",
+        // Classic scripts share a global scope in MV3 pages and importScripts.
+        // Give generated decoder/helpers a unique namespace per file.
+        identifiersPrefix: "amp_" + path.basename(name, ".js") + "_",
         transformObjectKeys: false,
         numbersToExpressions: false,
         simplify: true,

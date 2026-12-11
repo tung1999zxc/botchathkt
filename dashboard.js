@@ -907,11 +907,17 @@ window.resetLocalConfig = function (adsetId, btn) {
 window.renderCampaignTable = function (campaigns, accountName) {
   document.getElementById("campaignModalTitle").innerText =
     `CHIẾN DỊCH: ${accountName} (${campaigns.length} CD)`;
-  let html = "";
+  const campaignTbody = document.getElementById("campaignTableBody");
+  // Mỗi dòng = 1 phần tử HTML (để chèn theo lô, không block UI)
+  const campaignRowChunks = [];
 
   if (campaigns.length === 0) {
-    document.getElementById("campaignTableBody").innerHTML =
-      `<tr><td colspan="13" style="text-align:center; color:#606770;">Không có chiến dịch nào!</td></tr>`;
+    renderRowsChunked(
+      campaignTbody,
+      [],
+      _nextRenderToken(campaignTbody),
+      `<tr><td colspan="13" style="text-align:center; color:#606770;">Không có chiến dịch nào!</td></tr>`,
+    );
     return;
   }
 
@@ -974,7 +980,7 @@ window.renderCampaignTable = function (campaigns, accountName) {
       }
     }
 
-    html += `
+    campaignRowChunks.push(`
             <tr>
                 <td>
                     <label class="switch">
@@ -995,10 +1001,15 @@ window.renderCampaignTable = function (campaigns, accountName) {
                 <td style="font-family:monospace; color:#4b4f56;">${cpc}</td>
                 <td style="color:#1877f2; font-family:monospace; font-weight:bold;">${ctr}</td>
             </tr>
-        `;
+        `);
   });
 
-  document.getElementById("campaignTableBody").innerHTML = html;
+  // (B1) Render theo lô — không block UI khi có nhiều chiến dịch.
+  renderRowsChunked(
+    campaignTbody,
+    campaignRowChunks,
+    _nextRenderToken(campaignTbody),
+  );
 };
 
 window.toggleCampaign = async function (campaignId, checkboxElement) {
@@ -2363,23 +2374,41 @@ document.addEventListener("DOMContentLoaded", async () => {
       return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
     };
 
+    // ⚡ Chỉ ghi DOM khi giá trị thực sự đổi (tránh repaint mỗi giây vô ích)
+    let _lastCountdownText = "";
+    let _lastCountdownState = "";
     const renderCountdown = () => {
       if (!countdownValue) return;
       const remaining = nextAutoScanAt - Date.now();
-      countdownValue.textContent = formatCountdown(remaining);
+      const text = formatCountdown(remaining);
+      if (text !== _lastCountdownText) {
+        countdownValue.textContent = text;
+        _lastCountdownText = text;
+      }
 
-      if (remaining <= 10000) {
-        countdownValue.style.color = "#fa383e";
-        if (countdownLabel) countdownLabel.textContent = "ĐANG QUÉT...";
-      } else {
-        countdownValue.style.color = "#1877f2";
-        if (countdownLabel) countdownLabel.textContent = "QUÉT SAU";
+      // Đổi trạng thái bằng class thay vì ghi inline style mỗi giây
+      const isScanning = remaining <= 10000;
+      const state = isScanning ? "scanning" : "waiting";
+      if (state !== _lastCountdownState) {
+        _lastCountdownState = state;
+        countdownValue.style.color = isScanning ? "#fa383e" : "#1877f2";
+        if (countdownLabel) {
+          countdownLabel.textContent = isScanning ? "ĐANG QUÉT..." : "QUÉT SAU";
+        }
       }
     };
 
     if (countdownBox) {
       renderCountdown();
-      setInterval(renderCountdown, 1000);
+      // Tạm dừng khi tab ẩn để không tốn CPU lúc không nhìn thấy
+      const _countdownTimer = setInterval(() => {
+        if (document.hidden) return;
+        renderCountdown();
+      }, 1000);
+      void _countdownTimer; // giữ handle để không bị lint báo unused
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) renderCountdown();
+      });
     }
 
     /* -----------------------------------------------------------------

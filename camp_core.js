@@ -92,6 +92,32 @@
   const MAX_AUTO_PAUSED = 100;
   const SAVE_DEBOUNCE_MS = 3 * 60 * 1000;
 
+  // ⚡ Song song CÓ GIỚI HẠN (tránh Meta rate-limit).
+  //    Mặc định 2-3 request cùng lúc là điểm cân bằng an toàn.
+  const SCAN_ACCOUNT_CONCURRENCY = 3; // số tài khoản quét cùng lúc
+  const SCAN_CHUNK_CONCURRENCY = 2; // số chunk campaign gọi cùng lúc / tài khoản
+
+  /**
+   * Chạy `worker(item, index)` cho từng item với tối đa `limit` việc cùng lúc.
+   * Kết quả trả về GIỮ ĐÚNG THỨ TỰ của mảng đầu vào.
+   */
+  async function mapWithConcurrency(items, limit, worker) {
+    const list = Array.isArray(items) ? items : [];
+    const results = new Array(list.length);
+    const max = Math.max(1, Math.min(Number(limit) || 1, list.length || 1));
+    let nextIndex = 0;
+    const runOne = async () => {
+      while (nextIndex < list.length) {
+        const i = nextIndex++;
+        results[i] = await worker(list[i], i);
+      }
+    };
+    const runners = [];
+    for (let k = 0; k < max; k++) runners.push(runOne());
+    await Promise.all(runners);
+    return results;
+  }
+
   /* ------------------------------------------------------------------
    * TIỆN ÍCH
    * ---------------------------------------------------------------- */
@@ -1312,19 +1338,26 @@
 
         const collected = [];
         let anyOk = false;
-        for (const chunk of chunks) {
-          const campaignFilter = encodeURIComponent(
-            JSON.stringify([
-              {
-                field: "campaign_id",
-                operator: "IN",
-                value: chunk,
-              },
-            ]),
-          );
-          const page = await graphGet(
-            `${baseUrl}&filtering=${campaignFilter}&access_token=${encodeURIComponent(token)}`,
-          );
+        // ⚡ Gọi song song CÓ GIỚI HẠN các chunk (kết quả ghép đúng thứ tự).
+        const chunkPages = await mapWithConcurrency(
+          chunks,
+          SCAN_CHUNK_CONCURRENCY,
+          async (chunk) => {
+            const campaignFilter = encodeURIComponent(
+              JSON.stringify([
+                {
+                  field: "campaign_id",
+                  operator: "IN",
+                  value: chunk,
+                },
+              ]),
+            );
+            return graphGet(
+              `${baseUrl}&filtering=${campaignFilter}&access_token=${encodeURIComponent(token)}`,
+            );
+          },
+        );
+        for (const page of chunkPages) {
           if (page?.error) {
             console.warn(
               `[CAMP CORE] ⚠️ Filter campaign_id bị từ chối (${page.error.message}) → fallback.`,
@@ -1507,6 +1540,7 @@
         logs: [],
         dayStamp: dayKey(),
         error: "",
+        progress: null,
       };
     }
     return {
@@ -1519,6 +1553,8 @@
       logs: Array.isArray(s.logs) ? s.logs.slice(0, MAX_LOGS) : [],
       dayStamp: s.dayStamp || dayKey(),
       error: s.error || "",
+      // Tiến độ quét hiện tại (để dashboard hiển thị "đang làm bước nào")
+      progress: s.progress && typeof s.progress === "object" ? s.progress : null,
     };
   }
 
@@ -1535,6 +1571,7 @@
         // Luôn là ngày hiện tại — không dùng state.dayStamp (có thể đóng băng)
         dayStamp: dayKey(),
         error: state.error || "",
+        progress: state.progress || null,
       },
     });
   }
@@ -2128,6 +2165,32 @@
       // (A1) Mở phiên gộp storage → các lần đọc/ghi ngưỡng, khoá, mốc
       //      so sánh trong vòng quét này dùng RAM, ghi xuống storage 1 lần.
       startStorageSession();
+
+      // 📊 TIẾN ĐỘ: báo dashboard đang ở bước nào (ghi vào state.progress).
+      const reportProgress = async (patch) => {
+        try {
+          const cur = await getState();
+          cur.progress = { ...patch, updatedAt: Date.now() };
+          await setState(cur);
+          // Báo dashboard để hiển thị tiến độ (không có listener → bỏ qua).
+          try {
+            chrome.runtime?.sendMessage?.({
+              type: "camp-core-progress",
+              progress: cur.progress,
+            })?.catch?.(() => {});
+          } catch (e) {
+            /* bỏ qua */
+          }
+        } catch (e) {
+          /* bỏ qua lỗi tiến độ */
+        }
+      };
+      await reportProgress({
+        step: "accounts",
+        label: "Đang lấy dữ liệu nhóm quảng cáo…",
+        done: 0,
+        total: ids.length,
+      });
       // (A2) Nạp sẵn index tag inbox 1 LẦN → không đọc/deserialize
       //      "inboxBgCache" cho từng nhóm nữa.
       if (settings.useCpl || settings.useCpcCombo) {
@@ -2136,12 +2199,26 @@
       const inboxIndex = await getInboxTagIndex();
 
       const allRows = [];
-      for (const id of ids) {
-        const rows = await fetchAdsetsForAccount(token, id, settings, {
-          inboxIndex,
-        });
-        allRows.push(...rows);
-      }
+      // ⚡ Song song CÓ GIỚI HẠN giữa các tài khoản (kết quả giữ đúng thứ tự).
+      let _accountsDone = 0;
+      const perAccountRows = await mapWithConcurrency(
+        ids,
+        SCAN_ACCOUNT_CONCURRENCY,
+        async (id) => {
+          const rows = await fetchAdsetsForAccount(token, id, settings, {
+            inboxIndex,
+          });
+          _accountsDone++;
+          await reportProgress({
+            step: "accounts",
+            label: "Đang lấy dữ liệu nhóm quảng cáo…",
+            done: _accountsDone,
+            total: ids.length,
+          });
+          return rows;
+        },
+      );
+      for (const rows of perAccountRows) allRows.push(...(rows || []));
       // 🔒 AN TOÀN: KHÔNG ghi đè cache bằng mảng RỖNG.
       //    Nếu vì lý do gì đó không quét được nhóm nào → giữ nguyên cache cũ
       //    để bảng không bị trống bất thường.
@@ -2163,8 +2240,21 @@
       //   - Nếu không xác định được số (nhóm không có tag [N1] hoặc cache
       //     inbox chưa sẵn sàng) → channel = "unknown" → BỎ QUA lần nâng
       //     ngưỡng này (chờ lần sau), KHÔNG ghi mốc.
+      let _raiseDone = 0;
+      let _raiseWorked = 0;
       for (const row of allRows) {
         if (row.error) continue;
+        // 📊 TIẾN ĐỘ (bước nâng ngưỡng) — báo mỗi 10 nhóm để không ghi quá nhiều.
+        _raiseDone++;
+        _raiseWorked++;
+        if (_raiseWorked % 10 === 0 || _raiseDone === allRows.length) {
+          await reportProgress({
+            step: "raise",
+            label: "Đang xử lý ngưỡng từng nhóm…",
+            done: _raiseDone,
+            total: allRows.length,
+          });
+        }
         const res2 = await raiseThresholdForAdset(
           row.adsetId,
           row.raiseCount ?? row.resultCount,
@@ -2632,6 +2722,7 @@
       state.error = "";
       state.scannedAt = Date.now();
       state.nextScanAt = Date.now() + SCAN_INTERVAL_MS;
+      state.progress = null; // quét xong → xoá tiến độ
       await setState(state);
 
       // Báo dashboard biết có dữ liệu mới
@@ -2651,6 +2742,7 @@
     } catch (e) {
       state.error = e?.message || String(e);
       state.nextScanAt = Date.now() + SCAN_INTERVAL_MS;
+      state.progress = null; // lỗi → xoá tiến độ
       await setState(state);
       console.error("[CAMP CORE] ❌ Lỗi quét:", e);
       return { ok: false, error: state.error };

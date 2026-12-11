@@ -2472,6 +2472,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     /* -----------------------------------------------------------------
      * RENDER bảng Chỉ Số từ cache của background
      * ----------------------------------------------------------------- */
+    // ⭐ renderScanFromCache giờ là hàm thường (đã export ra window), tách khỏi
+    //    closure để listener "camp-core-progress" (scope khác) gọi lại được
+    //    mà KHÔNG nhân đôi: token chống chèn đè đã nằm trong renderRowsChunked.
     const renderScanFromCache = async (targetStatus = "ACTIVE") => {
       // Export ra window để listener ở scope khác (prepayData, camp-core-updated) gọi được
       const tableBody = document.getElementById("resultTableBody");
@@ -3273,6 +3276,20 @@ document.addEventListener("DOMContentLoaded", async () => {
      * ----------------------------------------------------------------- */
     try {
       chrome.runtime?.onMessage?.addListener(async (msg) => {
+        if (msg?.type === "camp-core-progress") {
+          // 📊 Cập nhật tiến độ từng bước (không đụng bảng → không nhấp nháy)
+          const p = msg.progress || {};
+          const pct = p.total ? ` (${p.done}/${p.total})` : "";
+          const line = `⏳ ${p.label || "Đang quét…"}${pct}`;
+          const loadingEl = document.getElementById("loading");
+          if (loadingEl) {
+            loadingEl.style.display = "block";
+            loadingEl.textContent = line;
+          }
+          const sub = document.getElementById("globalLoadingSub");
+          if (sub) sub.textContent = line;
+          return;
+        }
         if (msg?.type === "camp-core-updated") {
           // (G) Đồng bộ ngưỡng từ nguồn chuẩn trước khi render
           try {
@@ -3300,6 +3317,9 @@ document.addEventListener("DOMContentLoaded", async () => {
           } catch (e) {
             /* bỏ qua */
           }
+          // ✅ Quét xong → ẩn dòng tiến độ (renderScanFromCache cũng đã ẩn)
+          const loadingEl = document.getElementById("loading");
+          if (loadingEl) loadingEl.style.display = "none";
         }
       });
     } catch (e) {

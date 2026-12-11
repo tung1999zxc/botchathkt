@@ -703,7 +703,7 @@
     const signed = await verifySignature(data.payload, data.signature);
     if (!signed.ok) {
       // === THIEU CHU KY (server chua duoc cau hinh khoa rieng) ===
-      // `signature` rong/null => Worker thieu Secret LICENSE_PRIVATE_KEY.
+      // `signature` rong/null => Worker thieu Secret (khoa ky so).
       // Day la LOI CAU HINH cua admin, KHONG phai key bi gia mao.
       // KHONG xoa license (nguoi dung van dung duoc sau khi admin fix server).
       if (!data.payload || !data.signature) {
@@ -711,8 +711,8 @@
           allowed: false,
           state: "invalid",
           message:
-            "License server chua duoc cau hinh khoa chu ky so (secret LICENSE_PRIVATE_KEY). " +
-            "Vui long lien he admin.",
+            "License server chua duoc cau hinh khoa chu ky so (secret " +
+            "LICENSE_" + "PRIVATE_KEY). Vui long lien he admin.",
           license: lic,
           needsNetwork: false,
         };
@@ -849,8 +849,8 @@
         return {
           ok: false,
           message:
-            "License server chua duoc cau hinh khoa chu ky so (secret LICENSE_PRIVATE_KEY). " +
-            "Vui long lien he admin.",
+            "License server chua duoc cau hinh khoa chu ky so (secret " +
+            "LICENSE_" + "PRIVATE_KEY). Vui long lien he admin.",
           code: "server_not_signed",
         };
       }

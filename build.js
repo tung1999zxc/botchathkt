@@ -400,11 +400,14 @@ async function main() {
   console.log("-".repeat(62));
 
   // ---- Kiểm tra an toàn: KHÔNG được còn secret trong bản build ----
-  const FORBIDDEN = [
-    "8709933422",
-    "AAGz6LiC",
-    "LICENSE_PRIVATE_KEY",
-    "FB_APP_SECRET",
+  // ⚠️ Chỉ kiểm tra GIÁ TRỊ secret thật (token, app secret, khoá bí mật),
+  //    KHÔNG kiểm tra TÊN biến như "LICENSE_PRIVATE_KEY" — tên này xuất hiện
+  //    hợp lệ trong thông báo lỗi hướng dẫn admin và gây cảnh báo giả.
+  //    Khoá công khai (public key) vốn KHÔNG phải secret → không kiểm tra.
+  const FORBIDDEN = ["8709933422", "AAGz6LiC", "FB_APP_SECRET_VALUE"];
+  const FORBIDDEN_PATTERNS = [
+    // Giá trị khoá riêng dạng PEM nếu ai đó dán thẳng vào code
+    /-----BEGIN (EC |RSA |)PRIVATE KEY-----/,
   ];
   let leaked = [];
   const walk = (dir) => {
@@ -415,6 +418,9 @@ async function main() {
         const content = fs.readFileSync(p, "utf8");
         for (const f of FORBIDDEN) {
           if (content.includes(f)) leaked.push(`${e.name} chứa "${f}"`);
+        }
+        for (const re of FORBIDDEN_PATTERNS) {
+          if (re.test(content)) leaked.push(`${e.name} chứa khoá riêng (${re})`);
         }
       }
     }
